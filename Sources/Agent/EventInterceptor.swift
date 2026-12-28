@@ -19,6 +19,42 @@ final class EventInterceptor {
     var onAppDragBegan: ((DockItem) -> Void)?
     var onAppDragMoved: ((CGPoint) -> Void)?
     var onAppDragEnded: ((CGPoint) -> Void)?
+    var onDragCancel: (() -> Void)?
+    private var escapeMonitor: Any?
+
+    /// A non-activating panel leaves keyboard focus in the front application.
+    /// Observe Escape only for the lifetime of a drag, without consuming it.
+    func watchDragEscape(_ enabled: Bool) {
+        if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
+        escapeMonitor = nil
+        guard enabled else { return }
+        escapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 { self?.onDragCancel?() }
+        }
+    }
+
+    /// Bound main-queue work to the newest unprocessed sample, even with a
+    /// high-polling-rate mouse. Each drag has its own queue slot.
+    private final class MoveSlot {
+        private var point: CGPoint?
+        private let lock = NSLock()
+
+        func submit(_ next: CGPoint, deliver: @escaping (CGPoint) -> Void) {
+            let enqueue = lock.withLock {
+                let wasEmpty = point == nil
+                point = next
+                return wasEmpty
+            }
+            guard enqueue else { return }
+            DispatchQueue.main.async {
+                let latest = self.lock.withLock {
+                    defer { self.point = nil }
+                    return self.point
+                }
+                if let latest { deliver(latest) }
+            }
+        }
+    }
 
     private let replayMarker: Int64 = 0x44_46_4F_4C // "DFOL"
     private var tap: CFMachPort?
@@ -34,6 +70,7 @@ final class EventInterceptor {
     private var pending: (event: CGEvent, folderID: String, item: DockItem, start: CGPoint)?
     private var swallowLeftUp = false
     private var swallowRightUp = false
+    private var moves = MoveSlot()
     private var appDrag: (item: DockItem, start: CGPoint, active: Bool)?
 
     var isRunning: Bool { tap != nil }
@@ -67,11 +104,12 @@ final class EventInterceptor {
     func start() -> Bool {
         guard tap == nil else { return true }
         updateScreens()
-        let types: [CGEventType] = [.leftMouseDown, .leftMouseUp, .leftMouseDragged, .rightMouseDown, .rightMouseUp, .otherMouseDown]
-        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        let types: [CGEventType] = [.leftMouseDown, .leftMouseUp, .leftMouseDragged,
+                                    .rightMouseDown, .rightMouseUp, .otherMouseDown]
+        let mouseMask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-            eventsOfInterest: mask,
+            eventsOfInterest: mouseMask,
             callback: { _, type, event, refcon in
                 let me = Unmanaged<EventInterceptor>.fromOpaque(refcon!).takeUnretainedValue()
                 return me.handle(type: type, event: event)
@@ -116,9 +154,10 @@ final class EventInterceptor {
                     drag.active = true
                     appDrag = drag
                     let item = drag.item
-                    main { self.onAppDragBegan?(item) }
+                    beginDrag(item, at: location)
+                } else if drag.active {
+                    moves.submit(location) { self.onAppDragMoved?($0) }
                 }
-                if drag.active { main { self.onAppDragMoved?(location) } }
             }
             return pass
         }
@@ -137,7 +176,11 @@ final class EventInterceptor {
         }
         if type == .leftMouseUp, swallowLeftUp { swallowLeftUp = false; return nil }
         if type == .rightMouseUp, swallowRightUp { swallowRightUp = false; return nil }
-        if let panel, panel.contains(location) { return pass }   // clicks inside the popup
+        // A gesture starting in the popup belongs to AppKit. A folder tile
+        // press, however, may jump straight into its popup on the very first
+        // movement and still needs to be handed back to the Dock.
+        if let panel, panel.contains(location),
+           pending == nil || (type != .leftMouseDragged && type != .leftMouseUp) { return pass }
 
         switch type {
         case .leftMouseDown:
@@ -170,7 +213,7 @@ final class EventInterceptor {
                     }
                     appDrag = (p.item, p.start, true)
                     let item = p.item
-                    main { self.onAppDragBegan?(item) }
+                    beginDrag(item, at: location)
                 }
                 return nil
             }
@@ -197,6 +240,14 @@ final class EventInterceptor {
             break
         }
         return pass
+    }
+
+    private func beginDrag(_ item: DockItem, at point: CGPoint) {
+        moves = MoveSlot()
+        main {
+            self.onAppDragBegan?(item)
+            self.onAppDragMoved?(point)
+        }
     }
 
     /// Cheap check before asking the Dock: is the point near a screen edge the Dock could be on?

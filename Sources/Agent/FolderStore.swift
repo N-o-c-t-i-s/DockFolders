@@ -26,6 +26,38 @@ struct Folder: Codable, Identifiable, Equatable {
 
 }
 
+/// The grid is also the folder's capacity. Older folders may span several pages
+/// after the user chooses a smaller grid, but they may only shrink or reorder.
+enum FolderCapacity {
+    static let sizes = [3, 6, 9, 16]
+    static var limit: Int {
+        get {
+            let size = UserDefaults.standard.integer(forKey: "appsPerPage")
+            return sizes.contains(size) ? size : 9
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "appsPerPage") }
+    }
+
+    struct Addition {
+        let apps: [URL]
+        let available: Int
+
+        init(_ urls: [URL], existing: [String] = [], limit: Int = FolderCapacity.limit) {
+            var seen = Set(existing)
+            available = max(0, limit - seen.count)
+            apps = urls.filter { $0.pathExtension == "app" && seen.insert($0.path).inserted }
+        }
+
+        var fits: Bool { apps.count <= available }
+        var rejectionLabel: String? {
+            if apps.isEmpty { return "Already in Folder" }
+            guard !fits else { return nil }
+            if available == 0 { return "Folder Full" }
+            return available == 1 ? "1 Space Left" : "\(available) Spaces Left"
+        }
+    }
+}
+
 /// Persists folders as JSON in Application Support.
 final class FolderStore {
     static let shared = FolderStore()
@@ -48,13 +80,39 @@ final class FolderStore {
         folders = file.folders
     }
 
-    private func save() {
-        try? FileManager.default.createDirectory(at: DFShared.supportDirectory, withIntermediateDirectories: true)
+    private func persist(_ snapshot: [Folder]) throws {
+        try FileManager.default.createDirectory(at: DFShared.supportDirectory, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(FileFormat(folders: folders)) {
-            try? data.write(to: DFShared.storeURL, options: .atomic)
+        let data = try encoder.encode(FileFormat(folders: snapshot))
+        try data.write(to: DFShared.storeURL, options: .atomic)
+    }
+
+    private func save() { try? persist(folders) }
+
+    /// Publish one durable snapshot. No observer can see an app in both folders or
+    /// an intermediate empty source. Removed folders are returned for Dock cleanup.
+    func move(_ urls: [URL], to targetID: String) -> (target: Folder, sources: [Folder])? {
+        guard let index = folders.firstIndex(where: { $0.id == targetID }) else { return nil }
+        let addition = FolderCapacity.Addition(urls, existing: folders[index].apps)
+        guard addition.fits, !addition.apps.isEmpty else { return nil }
+        let paths = addition.apps.map(\.path)
+        let moving = Set(paths)
+        var snapshot = folders
+        snapshot[index].apps = Self.unique(snapshot[index].apps + paths)
+        let target = snapshot[index]
+        var sources = [Folder]()
+        for i in snapshot.indices where i != index && snapshot[i].apps.contains(where: moving.contains) {
+            snapshot[i].apps.removeAll(where: moving.contains)
+            sources.append(snapshot[i])
         }
+        let emptied = Set(sources.filter { $0.apps.isEmpty }.map(\.id))
+        snapshot.removeAll { emptied.contains($0.id) }
+        do { try persist(snapshot) } catch { return nil }
+        folders = snapshot
+        onChange?(target)
+        NotificationCenter.default.post(name: Self.didChange, object: nil)
+        return (target, sources)
     }
 
     func folder(id: String) -> Folder? { folders.first { $0.id == id } }
@@ -65,14 +123,16 @@ final class FolderStore {
     }
 
     @discardableResult
-    func create(name: String, apps: [URL]) -> Folder {
+    func create(name: String, apps: [URL]) -> Folder? {
+        let paths = Self.unique(apps.map(\.path))
+        guard paths.count <= FolderCapacity.limit else { return nil }
         var id = ""
         repeat {
             id = (0..<16).map { _ in String("0123456789abcdef".randomElement()!) }.joined()
         } while folder(id: id) != nil
         let used = Set(folders.compactMap(\.slot))
         let slot = (1...).first { !used.contains($0) }!
-        let folder = Folder(id: id, name: name, apps: Self.unique(apps.map(\.path)),
+        let folder = Folder(id: id, name: name, apps: paths,
                             stubName: uniqueStubName(for: name, excluding: nil), slot: slot)
         folders.append(folder)
         save()
@@ -84,8 +144,12 @@ final class FolderStore {
     @discardableResult
     func update(_ id: String, _ mutate: (inout Folder) -> Void) -> Folder? {
         guard let index = folders.firstIndex(where: { $0.id == id }) else { return nil }
-        mutate(&folders[index])
-        folders[index].apps = Self.unique(folders[index].apps)
+        var updated = folders[index]
+        mutate(&updated)
+        updated.apps = Self.unique(updated.apps)
+        guard updated.apps.count <= FolderCapacity.limit ||
+              Set(updated.apps).isSubset(of: folders[index].apps) else { return nil }
+        folders[index] = updated
         save()
         onChange?(folders[index])
         NotificationCenter.default.post(name: Self.didChange, object: nil)

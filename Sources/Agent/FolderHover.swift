@@ -78,10 +78,12 @@ final class FolderHover {
         }
         guard !current.opened,
               Date().timeIntervalSince(current.since) >= FolderPopupMotion.hoverOpenDelay else { return }
-        hovered?.opened = true
-        guard panel.folderID != folderID else { return }
-        panel.show(folderID: folderID, item: item)
-        panel.openedByHover = true
+        if panel.folderID != folderID {
+            panel.show(folderID: folderID, item: item, viaHover: true)
+        }
+        // A hover may have gone stale while preparing its apps. Give the
+        // next visit its own dwell period rather than consuming it.
+        if panel.folderID == folderID { hovered?.opened = true } else { hovered = nil }
     }
 
     private var primaryHeight: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }

@@ -16,7 +16,7 @@ enum FolderActions {
     /// comes in where they were.
     static func combineInDock(dragged: URL, onto target: URL) {
         let apps = [target, dragged]
-        let folder = store.create(name: FolderNaming.name(for: apps), apps: apps)
+        guard let folder = store.create(name: FolderNaming.name(for: apps), apps: apps) else { return }
         do {
             try StubManager.install(folder)
         } catch {
@@ -71,8 +71,13 @@ enum FolderActions {
 
     /// Creates a folder and adds its tile to the end of the Dock's apps.
     static func createFolder(apps: [URL]) {
-        let apps = apps.filter { $0.pathExtension == "app" }
-        let folder = store.create(name: FolderNaming.name(for: apps), apps: apps)
+        let addition = FolderCapacity.Addition(apps)
+        guard addition.fits else {
+            reportCapacity("Maximum \(FolderCapacity.limit) Apps per Folder")
+            return
+        }
+        let apps = addition.apps
+        guard let folder = store.create(name: FolderNaming.name(for: apps), apps: apps) else { return }
         do {
             try StubManager.install(folder)
         } catch {
@@ -139,30 +144,32 @@ enum FolderActions {
 
     /// An app dragged from the Dock onto a folder: it goes into the folder, and its tile leaves the
     /// Dock as quickly as possible.
-    static func dropFromDock(_ url: URL, into folderID: String, releasedOnDock: Bool) {
+    @discardableResult
+    static func dropFromDock(_ url: URL, into folderID: String, releasedOnDock: Bool) -> Bool {
+        guard add([url], to: folderID, removeFromDock: false) else { return false }
         DockPrefs.noteLiveRemoval(url)
-        add([url], to: folderID, removeFromDock: false)
         if releasedOnDock {
             // Let go on the Dock itself: the Dock has just set the tile down beside the folder. Take
             // it out the moment its menu answers (a running app just stops being kept).
-            removeWhenSettled(url, attempts: 5)
+            removeWhenSettled(url, in: folderID, attempts: 5, delay: 0.25)
         } else {
             // Let go above the Dock: the Dock removes the tile itself, as for any app dragged off.
             // If it was let go too close and the Dock kept it, take it out.
             let running = NSWorkspace.shared.runningApplications.contains {
                 $0.bundleURL?.standardizedFileURL.path == url.standardizedFileURL.path
             }
-            guard !running else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                if DockAX.shared.item(for: url) != nil { DockLive.unpinApp(at: url) }
-            }
+            guard !running else { return true }
+            removeWhenSettled(url, in: folderID, attempts: 1, delay: 0.5)
         }
+        return true
     }
 
-    private static func removeWhenSettled(_ url: URL, attempts: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+    private static func removeWhenSettled(_ url: URL, in folderID: String, attempts: Int, delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            // The user can drag the app back out while the Dock settles.
+            guard store.folder(id: folderID)?.apps.contains(url.path) == true else { return }
             if DockLive.unpinApp(at: url) || attempts <= 1 { return }
-            removeWhenSettled(url, attempts: attempts - 1)
+            removeWhenSettled(url, in: folderID, attempts: attempts - 1, delay: 0.12)
         }
     }
 
@@ -217,12 +224,12 @@ enum FolderActions {
 
     /// A folder dragged onto another: all its apps move in (after the others), and the dragged
     /// folder, left empty, goes (its tile leaving the Dock).
-    static func mergeFolder(_ sourceID: String, into targetID: String) {
-        guard sourceID != targetID, let source = store.folder(id: sourceID), store.folder(id: targetID) != nil else { return }
-        // An app lives in one folder, so adding them here takes them out of the source, which is
-        // deleted once empty.
-        add(source.appURLs, to: targetID, removeFromDock: false)
-        if store.folder(id: sourceID) != nil { delete(sourceID) }   // e.g. its apps no longer exist
+    @discardableResult
+    static func mergeFolder(_ sourceID: String, into targetID: String) -> Bool {
+        guard sourceID != targetID, let source = store.folder(id: sourceID) else { return false }
+        // Only a successful addition may remove apps from the source. The normal
+        // move path deletes it if all its apps were transferred.
+        return add(source.appURLs, to: targetID, removeFromDock: false)
     }
 
     /// Takes apps' tiles out of the Dock (each with the Dock's poof, unless the app is running:
@@ -240,38 +247,79 @@ enum FolderActions {
         let paths = Set(urls.map(\.path))
         for other in store.folders where other.id != folderID && other.apps.contains(where: paths.contains) {
             guard let updated = store.update(other.id, { $0.apps.removeAll(where: paths.contains) }) else { continue }
-            StubManager.refreshTile(updated)
-            if updated.apps.isEmpty { delete(other.id) }
+            if updated.apps.isEmpty { delete(other.id) } else { StubManager.scheduleTileRefresh(updated) }
         }
     }
 
-    static func add(_ appURLs: [URL], to folderID: String, removeFromDock: Bool) {
-        let apps = appURLs.filter { $0.pathExtension == "app" }
-        guard !apps.isEmpty, let before = store.folder(id: folderID),
-              let folder = store.update(folderID, { $0.apps += apps.map(\.path) }) else { return }
-        takeFromOtherFolders(apps, except: folderID)
-        StubManager.refreshTile(folder)
+    /// Revalidate the source at release, not just when the pointer entered the target.
+    @discardableResult
+    static func transfer(_ url: URL, from sourceID: String, to targetID: String) -> Bool {
+        guard sourceID != targetID, store.folder(id: sourceID)?.apps.contains(url.path) == true,
+              FileManager.default.fileExists(atPath: url.path) else { return false }
+        return add([url], to: targetID, removeFromDock: false)
+    }
+
+    @discardableResult
+    static func add(_ appURLs: [URL], to folderID: String, removeFromDock: Bool) -> Bool {
+        guard let before = store.folder(id: folderID) else { return false }
+        let addition = FolderCapacity.Addition(appURLs, existing: before.apps)
+        guard !addition.apps.isEmpty else { return false }
+        if let reason = addition.rejectionLabel {
+            reportCapacity(reason, folder: before)
+            return false
+        }
+        let apps = addition.apps
+        guard let change = store.move(apps, to: folderID) else { return false }
+        let folder = change.target
+        for source in change.sources {
+            if source.apps.isEmpty { finishDeletion(source) } else { StubManager.scheduleTileRefresh(source) }
+        }
+        StubManager.scheduleTileRefresh(folder)
         FolderPanelController.shared.reload()
 
         // A folder joins the Dock once it has its first app (unless you turned Show in Dock off).
         let joinDock = before.apps.isEmpty && !folder.apps.isEmpty && folder.keepOutOfDock != true
             && !DockPrefs.containsTile(for: dockURL(for: folder))
         let leavingDock = removeFromDock ? apps.filter(DockPrefs.containsTile(for:)) : []
-        guard joinDock || !leavingDock.isEmpty else { return }
+        guard joinDock || !leavingDock.isEmpty else { return true }
         FolderPanelController.shared.close()
         takeOutOfDock(leavingDock) {
             if joinDock { showInDock(folder) }
         }
+        return true
+    }
+
+    private static let capacityTag = DockTag()
+    private static var capacityNotice: DispatchWorkItem?
+
+    /// Show a short, nonactivating label near the target or the picker.
+    private static func reportCapacity(_ message: String, folder: Folder? = nil) {
+        let mouse = NSEvent.mouseLocation
+        let height = NSScreen.screens.first?.frame.height ?? 0
+        let pointer = CGRect(x: mouse.x, y: height - mouse.y, width: 1, height: 1)
+        let tile = folder.flatMap { DockAX.shared.item(for: dockURL(for: $0)) }
+        let atPicker = SettingsController.shared.settingsWindow?.isKeyWindow == true
+        capacityNotice?.cancel()
+        capacityTag.show(message, forTile: atPicker ? pointer : tile?.frame ?? pointer)
+        let hide = DispatchWorkItem { capacityTag.hide() }
+        capacityNotice = hide
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: hide)
     }
 
     static func chooseApps(for folderID: String) {
         guard let folder = store.folder(id: folderID) else { return }
+        let available = FolderCapacity.limit - Set(folder.apps).count
+        guard available > 0 else {
+            reportCapacity("Folder Full", folder: folder)
+            return
+        }
         let previous = NSWorkspace.shared.frontmostApplication
         NSApp.activate()
         let panel = NSOpenPanel()
         panel.title = "Add Apps to “\(folder.name)”"
         panel.prompt = "Add"
-        panel.allowsMultipleSelection = true
+        panel.allowsMultipleSelection = available > 1
+        panel.message = available == 1 ? "Choose one app." : "Choose up to \(available) apps."
         panel.canChooseDirectories = false
         panel.treatsFilePackagesAsDirectories = false
         panel.allowedContentTypes = [.application]
@@ -293,16 +341,18 @@ enum FolderActions {
     /// `deleteIfEmpty`: from the folder itself, taking out its last app deletes the folder (like
     /// iOS). From Settings it's kept, empty and out of the Dock, until apps are added again.
     static func removeApp(_ url: URL, from folderID: String, deleteIfEmpty: Bool = false) {
-        guard let folder = store.update(folderID, { $0.apps.removeAll { $0 == url.path } }) else { return }
-        StubManager.refreshTile(folder)
+        guard store.folder(id: folderID)?.apps.contains(url.path) == true,
+              let folder = store.update(folderID, { $0.apps.removeAll { $0 == url.path } }) else { return }
+        StubManager.scheduleTileRefresh(folder)
         FolderPanelController.shared.reload()
         guard folder.apps.isEmpty else { return }
         if deleteIfEmpty { delete(folderID) } else { removeFromDock(folderID) }
     }
 
     static func moveAppToDock(_ url: URL, from folderID: String) {
-        guard let folder = store.update(folderID, { $0.apps.removeAll { $0 == url.path } }) else { return }
-        StubManager.refreshTile(folder)
+        guard store.folder(id: folderID)?.apps.contains(url.path) == true,
+              let folder = store.update(folderID, { $0.apps.removeAll { $0 == url.path } }) else { return }
+        StubManager.scheduleTileRefresh(folder)
         FolderPanelController.shared.close()
         if !DockPrefs.containsTile(for: url) {
             let running = NSWorkspace.shared.runningApplications.contains {
@@ -311,9 +361,12 @@ enum FolderActions {
             if running {
                 // Its tile is already showing; just keep it (silent).
                 DockPrefs.noteLivePin(url, tile: DockPrefs.appTile(for: url))
-                let pin = { if !DockLive.pinRunningApp(at: url) { DockPrefs.whenDockSaved { DockPrefs.modify { _ in } } } }
-                // With open apps kept in their folders, the Dock only now gives it its tile back.
-                if OpenAppsInFolders.isActive { DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: pin) } else { pin() }
+                // Wait for the animation, or for the Dock to restore a hidden running tile.
+                let delay = OpenAppsInFolders.isActive ? 0.6 : 0.22
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    guard !store.folders.contains(where: { $0.apps.contains(url.path) }) else { return }
+                    if !DockLive.pinRunningApp(at: url) { DockPrefs.whenDockSaved { DockPrefs.modify { _ in } } }
+                }
             } else {
                 // Only a restart can add a tile for an app that isn't open: save it for a quiet moment.
                 DockSettle.addApp(url, near: folderID)
@@ -463,9 +516,14 @@ enum FolderActions {
     /// tile slides out of the Dock a moment later.
     static func delete(_ folderID: String) {
         guard let folder = store.folder(id: folderID) else { return }
+        store.delete(folderID)
+        finishDeletion(folder)
+    }
+
+    private static func finishDeletion(_ folder: Folder) {
+        let folderID = folder.id
         FolderPanelController.shared.close(ifShowing: folderID)
         let inDock = DockPrefs.containsTile(for: dockURL(for: folder))
-        store.delete(folderID)
         EventInterceptor.shared.update(folders: store.folders)
         if inDock {
             hideFromDock(folder) { StubManager.remove(folder) }
@@ -479,7 +537,7 @@ enum FolderActions {
     /// Sets a folder's app order (from Settings); the Dock icon's 2×2 preview follows.
     static func setAppOrder(_ folderID: String, _ urls: [URL]) {
         guard let folder = store.folder(id: folderID) else { return }
-        let ordered = urls.map(\.path)
+        let ordered = urls.map(\.path).filter { folder.apps.contains($0) }
         let rest = folder.apps.filter { !ordered.contains($0) }
         guard ordered + rest != folder.apps,
               let updated = store.update(folderID, { $0.apps = ordered + rest }) else { return }
@@ -504,7 +562,7 @@ enum FolderActions {
     /// An empty new folder. It joins the Dock (at the end of its apps) once it has an app.
     @discardableResult
     static func newEmptyFolder() -> String? {
-        let folder = store.create(name: folderName, apps: [])
+        guard let folder = store.create(name: folderName, apps: []) else { return nil }
         do {
             try StubManager.install(folder)
         } catch {

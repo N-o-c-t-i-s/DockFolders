@@ -50,10 +50,13 @@ starts at login.
 - **Real folders in the Dock.** Each folder is a Dock icon showing its apps in a miniature grid,
   with the Dock's own name label and a running dot while any app inside is open.
 - **Liquid Glass popup.** Click a folder and its apps appear in clear macOS 26 glass, at the Dock's
-  icon size and spacing, with Dock-style magnification. Pages of 3, 6, 9 or 16 apps, with
-  two-finger swipes and page dots.
-- **Stable popup anchor under native Dock magnification.** The real folder icon shrinks with the
-  Dock exactly as macOS draws it, while the popup keeps its magnified position.
+  icon size and spacing. Only the icon under the pointer grows. Choose a limit of 3, 6, 9 or 16 apps.
+  Lowering the limit keeps existing apps accessible on additional pages.
+- **Dock magnification.** The popup follows the Dock wave and steadies as you point at an app.
+  Inside a folder the grid stays fixed. The selected icon follows the Dock's magnification
+  setting with a gentler range. Turn off **Follow Dock magnification** in General to adjust
+  the strength separately. Hovering shows the app name and, with the companion Vorssaint
+  update, its available window previews.
 - **Drag and drop, like iOS.**
   - Drag an app onto another app and hold: **Create Folder**, named by category ("Games",
     "Productivity & Finance", "Creativity"…).
@@ -106,12 +109,12 @@ Requires **macOS 26 Tahoe** or later on a Mac with Apple silicon.
 | Put a folder's apps back in the Dock | Right-click the folder → **Empty Folder** (the apps take the folder's place and the folder goes; one Dock refresh, since closed apps can only be added to the Dock that way) |
 | Remove/reorder apps, show/hide a folder in the Dock, delete it, options | Right-click the folder → **Settings…** (or open Dock Folders from Spotlight) |
 | Take an app out | Right-click it in the folder → Options → **Remove from Folder** or **Move to Dock** |
-| Apps per page and Dock icon grid, names or running dots under apps, icon size, magnification | Settings → ⚙︎ General → **Inside Folders** |
+| Apps per folder and Dock icon grid, names or running dots under apps, icon size, magnification | Settings → ⚙︎ General → **Inside Folders** |
 | Rearrange folders in the Dock | Drag them like any other Dock icon |
 
 
 Settings opens from a folder's right-click menu, or by opening Dock Folders again from Spotlight or
-Applications. Under ⚙︎ General you'll find apps per page, names or running dots under icons, icon
+Applications. Under ⚙︎ General you'll find apps per folder, names or running dots under icons, icon
 size, magnification, **Open folders on hover**, and the optional feature below.
 
 ## FAQ
@@ -208,10 +211,8 @@ everything uses system mechanisms.
   screen without turning auto-hide off, which would resize full-screen and tiled windows. Back on
   the Dock the hold is released, so the Dock's own hover and magnification carry on.
 - **Following the tile.** The popup reads the live folder-tile frame for hit-testing and Dock
-  holding. Once the Dock starts shrinking its real icon, the popup freezes only its own
-  fully magnified anchor, then catches up when the native tile returns to that size. Its pointer
-  remains where the Dock draws the tile's name label (measured: 5 pt pointer, tip 7.5 pt inside
-  the tile's top).
+  holding. A display-linked, critically damped spring smooths the tile position as the Dock
+  magnifies. The popup follows the tile along the Dock, holds its height and fades in place.
 - **Empty folders.** Taking the last app out of a folder from the folder itself (dragging it out,
   **Move to Dock** or **Remove from Folder**) deletes the folder, like iOS. Empty folders made or
   emptied in Settings stay, out of the Dock, and join it when their first app is added (unless you
@@ -238,9 +239,11 @@ everything uses system mechanisms.
   (`LSApplicationCategoryType`), like iOS: two games make "Games"; related categories get a group
   name ("Creativity", "Productivity & Finance", "Utilities"…); otherwise the category of the app
   it was dropped onto. Apps that don't declare one give "Folder".
-- **Dragging an app out of a folder.** Once the icon is carried past the folder's edge it becomes
-  a real drag of the app, like one from Finder, so the Dock makes room and adds it where you let go.
-  It's offered only as a link, and only over the Dock: let go anywhere else and it slides back.
+- **Dragging an app out of a folder.** Hover over another folder to see a preview of the
+  destination. Drop onto its tile or into its grid to move the app. Pause over a regular
+  Dock slot to place a link there. To remove only the folder entry, drag away from both
+  the grid and the Dock until **Remove from Folder** appears, then release. Press Escape
+  to cancel. A full destination leaves the source untouched.
 - **Saved for a quiet moment.** A few changes still need a restart: new names (the Dock only reads
   names when it starts) and putting an app that isn't running back in the Dock. They wait until your Mac locks or its display sleeps,
   so you never see the restart; **Update Now** in Settings does it straight away. If Dock Folders

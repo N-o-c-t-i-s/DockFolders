@@ -20,138 +20,204 @@ final class DockDragCollector {
 
     private struct Tile {
         let target: Target
-        let frame: CGRect   // global, top-left origin
+        let item: DockItem
+        var frame: CGRect
+        var liveItem: DockItem {
+            DockItem(element: item.element, subrole: item.subrole, title: item.title, url: item.url, frame: frame)
+        }
     }
 
     private var dragged: DockItem?
-    /// When the dragged tile is a folder: its id (it can be dropped onto another folder to merge).
     private var draggedFolderID: String?
-    private var lastPoint: CGPoint = .zero
-    /// Folder and app tiles where they are now (refreshed many times a second).
+    private var lastPoint: CGPoint?
     private var currentTiles: [Tile] = []
-    private var lastRefresh = Date.distantPast
     private var hover: Target?
-    private var hoverToken = 0
-    /// The folder that sprang open for this drag.
+    private var hoverSince: TimeInterval = 0
     private var openFolderID: String?
-    /// The app showing "Create Folder".
+    private var awaySince: TimeInterval?
     private var armedApp: URL?
-    /// While a dragged app rests on an open folder's tile: keeps the Dock from spring-loading it.
+    private var rejectedFolderID: String?
+    private var sampling: Timer?
+    private var lastIndexTime: TimeInterval = 0
+    private var releaseSeen: TimeInterval?
     private var springGuard: Timer?
     private var springNudge: CGFloat = 1
 
-    /// How long to hold before a folder springs open (quick: it only opens the folder)…
-    private static let folderHoldDelay: TimeInterval = 0.18
-    /// …and before Create Folder appears over an app (longer, so passing over one on the way
-    /// somewhere never makes a folder).
+    private static let folderHoldDelay: TimeInterval = 0.10
     private static let createFolderHoldDelay: TimeInterval = 0.5
-
-    // MARK: Drag (from the event tap, on the main thread)
+    private static let crossingGrace: TimeInterval = 0.16
 
     func began(_ item: DockItem) {
-        DockPrefs.noteDockEdited()   // the Dock may move or drop this tile, and saves that later
+        cancel()
+        DockPrefs.noteDockEdited()
         dragged = item
+        EventInterceptor.shared.watchDragEscape(true)
         let path = item.url?.standardizedFileURL.resolvingSymlinksInPath().path
         draggedFolderID = FolderStore.shared.folders.first {
             FolderActions.dockURL(for: $0).standardizedFileURL.resolvingSymlinksInPath().path == path
         }?.id
-        openFolderID = nil
-        armedApp = nil
-        hover = nil
-        currentTiles = tiles(excluding: item.url)
-        lastRefresh = Date()
+        rebuildIndex()
+        // A stationary mouse also needs fresh frames while the Dock makes room.
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            self?.sample()
+        }
+        sampling = timer
+        RunLoop.main.add(timer, forMode: .common)
+        startSpringGuard()
     }
 
     func moved(to point: CGPoint) {
-        guard let dragged else { return }
+        guard dragged != nil else { return }
+        let first = lastPoint == nil
         lastPoint = point
-        refreshTiles()
+        if first { sample() }
+    }
+
+    private func sample() {
+        guard dragged != nil, let point = lastPoint else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard NSEvent.pressedMouseButtons & 1 != 0 else {
+            // Let an already queued mouse-up finish first. A missing mouse-up
+            // (interrupted tap, switched Space) must never commit a drop.
+            if let releaseSeen {
+                if now - releaseSeen > 0.15 { cancel() }
+            } else { releaseSeen = now }
+            return
+        }
+        releaseSeen = nil
         let panel = FolderPanelController.shared
         if let open = openFolderID {
-            panel.setDropTargeted(panel.folderID == open && (panel.popupContains(cocoa(point)) || target(at: point) == .folder(open)))
-            return
-        }
-        var over = target(at: point)
-        // A folder goes into folders, not onto apps.
-        if draggedFolderID != nil, case .app? = over { over = nil }
-        if let armed = armedApp, over == .app(armed) {
-            if let frame = currentFrame(of: .app(armed)) { DockTag.shared.move(toTile: frame) }
-            return
-        }
-        guard over != hover else { return }
-        hover = over
-        hoverToken += 1
-        if armedApp != nil { armedApp = nil; DockTag.shared.hide() }
-        guard let over else { return }
-        // The Dock spring-loads a tile something rests on for half a second; keep that from
-        // happening while we wait (and after).
-        startSpringGuard()
-        // Held there (even without moving): act on it.
-        let token = hoverToken
-        let delay: TimeInterval
-        if case .app = over { delay = Self.createFolderHoldDelay } else { delay = Self.folderHoldDelay }
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, self.dragged != nil, self.hoverToken == token else { return }
-            // Still over that tile where it is now (not a gap it slid away from)?
-            self.refreshTiles(force: true)
-            guard self.target(at: self.lastPoint) == over else { return }
-            switch over {
-            case .folder(let id):
-                self.openFolderID = id
-                panel.show(folderID: id, item: nil)
-                panel.heldForDrop = true
+            if panel.folderID != open || !panel.heldForDrop {
+                openFolderID = nil
+                resetHover()
+            } else if panel.dropBodyContains(cocoa(point)) {
+                awaySince = nil
+                resetHover()
                 panel.setDropTargeted(true)
-                // Show where it will land (sliding to that page if the others are full): the app,
-                // or every app of a folder being dragged in.
-                if let source = self.draggedFolderID.flatMap(FolderStore.shared.folder(id:)) {
-                    panel.previewDrop(of: source.availableAppURLs)
-                } else {
-                    panel.previewDrop(of: self.dragged?.url)
-                }
-            case .app(let url):
-                guard let frame = self.currentFrame(of: over) else { return }
-                self.armedApp = url
-                DockTag.shared.show("Create Folder", forTile: frame)
+                return
             }
+        }
+        let tile = hit(at: point)
+        if let open = openFolderID {
+            if tile?.target == .folder(open) {
+                awaySince = nil
+                resetHover()
+                panel.setDropTargeted(true)
+                return
+            }
+            // Cross the space between the tile and the panel without
+            // collapsing it. An adjacent folder can arm during this grace.
+            panel.setDropTargeted(false)
+            if let awaySince {
+                if now - awaySince >= Self.crossingGrace { dismissDrop() }
+            } else { awaySince = now }
+        }
+        if tile?.target != hover {
+            resetHover()
+            hover = tile?.target
+            hoverSince = now
+        }
+        guard let tile else { return }
+        if armedApp != nil || rejectedFolderID != nil {
+            DockTag.shared.move(toTile: tile.frame)
+            return
+        }
+        switch tile.target {
+        case .folder(let id):
+            guard now - hoverSince >= Self.folderHoldDelay,
+                  let addition = addition(to: id) else { return }
+            dismissDrop()
+            if let reason = addition.rejectionLabel {
+                rejectedFolderID = id
+                DockTag.shared.show(reason, forTile: tile.frame)
+                return
+            }
+            guard panel.showDropTarget(folderID: id, item: tile.liveItem, urls: addition.apps) else {
+                resetHover()
+                return
+            }
+            openFolderID = id
+            awaySince = nil
+        case .app(let url):
+            guard now - hoverSince >= Self.createFolderHoldDelay else { return }
+            armedApp = url
+            DockTag.shared.show("Create Folder", forTile: tile.frame)
         }
     }
 
-    func ended(at point: CGPoint) {
-        DockPrefs.noteDockEdited()
-        let panel = FolderPanelController.shared
-        let url = dragged?.url
-        let open = openFolderID
-        let armed = armedApp
-        let sourceFolder = draggedFolderID
-        dragged = nil
-        draggedFolderID = nil
-        openFolderID = nil
+    private func addition(to id: String) -> FolderCapacity.Addition? {
+        guard id != draggedFolderID, let folder = FolderStore.shared.folder(id: id) else { return nil }
+        if let sourceID = draggedFolderID {
+            guard let source = FolderStore.shared.folder(id: sourceID) else { return nil }
+            return FolderCapacity.Addition(source.appURLs, existing: folder.apps)
+        }
+        guard let url = dragged?.url else { return nil }
+        return FolderCapacity.Addition([url], existing: folder.apps)
+    }
+
+    private func resetHover() {
+        if armedApp != nil || rejectedFolderID != nil { DockTag.shared.hide() }
         armedApp = nil
+        rejectedFolderID = nil
         hover = nil
-        hoverToken += 1
-        springGuard?.invalidate()
-        springGuard = nil
+    }
+
+    private func dismissDrop() {
+        guard let open = openFolderID else { return }
+        openFolderID = nil
+        awaySince = nil
+        let panel = FolderPanelController.shared
+        guard panel.folderID == open, panel.heldForDrop else { return }
         panel.heldForDrop = false
         panel.setDropTargeted(false)
-        DockTag.shared.hide()
-        guard let url else { return }
+        panel.close()
+    }
 
-        if let open, panel.folderID == open {
-            let inPopup = panel.popupContains(cocoa(point))
-            guard inPopup || target(at: point) == .folder(open) else {
-                panel.previewDrop(of: nil)   // let go elsewhere: the preview goes
-                return
-            }
-            // The preview becomes the app (or the folder's apps), in the same spot; the folder stays
-            // a moment to show it.
+    private func finish() {
+        if dragged != nil { EventInterceptor.shared.watchDragEscape(false) }
+        sampling?.invalidate()
+        sampling = nil
+        springGuard?.invalidate()
+        springGuard = nil
+        resetHover()
+        dragged = nil
+        draggedFolderID = nil
+        lastPoint = nil
+        releaseSeen = nil
+        currentTiles.removeAll(keepingCapacity: true)
+        openFolderID = nil
+        awaySince = nil
+    }
+
+    func cancel() {
+        dismissDrop()
+        finish()
+    }
+
+    func ended(at point: CGPoint) {
+        guard let url = dragged?.url else { cancel(); return }
+        DockPrefs.noteDockEdited()
+        let panel = FolderPanelController.shared
+        if let open = openFolderID, panel.folderID == open, panel.heldForDrop {
+            let inPopup = panel.dropBodyContains(cocoa(point))
+            guard inPopup || hit(at: point)?.target == .folder(open),
+                  let proposal = addition(to: open), proposal.rejectionLabel == nil else { cancel(); return }
+            let sourceFolder = draggedFolderID
+            finish()
+            panel.heldForDrop = false
+            panel.setDropTargeted(false)
+            let accepted: Bool
             if let sourceFolder {
-                FolderActions.mergeFolder(sourceFolder, into: open)
+                accepted = FolderActions.mergeFolder(sourceFolder, into: open)
             } else {
-                FolderActions.dropFromDock(url, into: open, releasedOnDock: !inPopup)
+                accepted = FolderActions.dropFromDock(url, into: open, releasedOnDock: !inPopup)
             }
-            panel.showDropLanded()
-        } else if let armed, target(at: point) == .app(armed) {
+            if accepted { panel.showDropLanded() } else { panel.close(ifShowing: open) }
+        } else if let armed = armedApp, hit(at: point)?.target == .app(armed) {
+            cancel()
             FolderActions.combineInDock(dragged: url, onto: armed)
+        } else {
+            cancel()
         }
     }
 
@@ -168,10 +234,11 @@ final class DockDragCollector {
             // Only while resting on the tile being held over (a sprung folder, or an app).
             guard let self, self.dragged != nil,
                   let resting = self.openFolderID.map({ Target.folder($0) }) ?? self.hover,
-                  self.target(at: self.lastPoint) == resting,
+                  let point = self.lastPoint, NSEvent.pressedMouseButtons & 1 != 0,
+                  self.hit(at: point)?.target == resting,
                   let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return }
             self.springNudge = -self.springNudge
-            let p = CGPoint(x: self.lastPoint.x + self.springNudge, y: self.lastPoint.y)
+            let p = CGPoint(x: point.x + self.springNudge, y: point.y)
             CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?
                 .postToPid(dock.processIdentifier)
         }
@@ -179,19 +246,31 @@ final class DockDragCollector {
 
     // MARK: Where the tiles are
 
-    private func refreshTiles(force: Bool = false) {
-        guard let dragged, force || Date().timeIntervalSince(lastRefresh) > 0.05 else { return }
-        currentTiles = tiles(excluding: dragged.url)
-        lastRefresh = Date()
+    private func rebuildIndex() {
+        currentTiles = tiles(excluding: dragged?.url)
+        lastIndexTime = ProcessInfo.processInfo.systemUptime
     }
 
-    private func target(at point: CGPoint) -> Target? {
-        // The middle of a tile where it is now (not its edges, where you'd aim to drop beside it).
-        currentTiles.first { $0.frame.insetBy(dx: $0.frame.width * 0.2, dy: -8).contains(point) }?.target
-    }
-
-    private func currentFrame(of target: Target) -> CGRect? {
-        currentTiles.first { $0.target == target }?.frame
+    private func hit(at point: CGPoint, retry: Bool = true) -> Tile? {
+        let vertical = CoreDock.orientation != .bottom
+        var invalid = false
+        for index in currentTiles.indices {
+            let tile = currentTiles[index]
+            guard DockDropGeometry.nearby(point, frame: tile.frame) else { continue }
+            let frame = AX.frame(tile.item.element)
+            guard frame.width > 0, frame.height > 0 else { invalid = true; continue }
+            currentTiles[index].frame = frame
+            let tracking = tile.target == hover || openFolderID.map { tile.target == .folder($0) } == true
+            if DockDropGeometry.accepts(point, frame: frame, vertical: vertical, tracking: tracking) {
+                return currentTiles[index]
+            }
+        }
+        // AX elements sometimes become invalid when Dock rebuilds its list.
+        if invalid, retry, ProcessInfo.processInfo.systemUptime - lastIndexTime > 0.18 {
+            rebuildIndex()
+            return hit(at: point, retry: false)
+        }
+        return nil
     }
 
     /// Folders and ordinary apps in the Dock (not Finder, the Apps launcher, or the dragged app).
@@ -203,11 +282,11 @@ final class DockDragCollector {
         let skip = path(draggedURL)
         return DockAX.shared.items.compactMap { item in
             guard item.frame.width > 0, let url = item.url, let p = path(url), p != skip else { return nil }
-            if let id = folders[p] { return Tile(target: .folder(id), frame: item.frame) }
-            guard item.subrole == "AXApplicationDockItem", url.pathExtension == "app" else { return nil }
+            if let id = folders[p] { return id == draggedFolderID ? nil : Tile(target: .folder(id), item: item, frame: item.frame) }
+            guard draggedFolderID == nil, item.subrole == "AXApplicationDockItem", url.pathExtension == "app" else { return nil }
             let bundleID = Bundle(url: url)?.bundleIdentifier
             guard bundleID != "com.apple.finder", bundleID != "com.apple.apps.launcher" else { return nil }
-            return Tile(target: .app(url), frame: item.frame)
+            return Tile(target: .app(url), item: item, frame: item.frame)
         }
     }
 

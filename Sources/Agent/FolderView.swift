@@ -17,9 +17,15 @@ struct FolderApp: Identifiable, Equatable {
     }
 }
 
+struct FolderHoverLabel {
+    let name: String
+    let icon: CGRect
+}
+
 final class FolderPanelModel: ObservableObject {
+    @Published var hoverLabel: FolderHoverLabel?
     @Published var apps: [FolderApp] = []
-    @Published var metrics = FolderMetrics(iconSize: 52, dockPitch: 56, appCount: 0, minBodyWidth: 0, magnification: 1)
+    @Published var metrics = FolderMetrics(iconSize: 52, dockPitch: 56, appCount: 0, minBodyWidth: 0)
     @Published var page = 0
     /// Horizontal position of the page strip; -page × width at rest, follows your fingers while swiping.
     @Published var stripOffset: CGFloat = 0
@@ -27,12 +33,8 @@ final class FolderPanelModel: ObservableObject {
     @Published var arrowEdge: Edge = .bottom
     /// Arrow tip position along its edge, measured from the body's leading (or top) side.
     @Published var arrowPosition: CGFloat = 0
-    /// The (smoothed) pointer in body coordinates (top-left origin); kept while magnification eases out.
-    @Published var pointer: CGPoint?
-    /// 0…1: how far magnification has eased in (it eases in and out like the Dock's).
-    @Published var magnificationAmount: CGFloat = 0
-    /// Whether the pointer is actually over the popup (names show only then).
-    @Published var hovering = false
+    /// Artwork scales on the selected page. Cell positions and click targets stay fixed.
+    @Published var iconScales: [CGFloat] = []
     /// The Dock's name label for this folder is showing under the popup's edge (while the pointer
     /// is on the folder's tile, or while an auto-hiding Dock is held up), and how wide it is.
     @Published var labelUnderneath = false
@@ -46,13 +48,10 @@ final class FolderPanelModel: ObservableObject {
     var onDragBegin: (FolderApp, CGPoint) -> Void = { _, _ in }
     var onDragEnd: () -> Void = {}
 
-    /// The app being dragged and where it is (body coordinates), while rearranging.
-    @Published var dragging: (id: String, location: CGPoint)?
-    /// Lifted (slightly larger, with a shadow) while held; settles back as it lands.
-    @Published var dragLifted = false
-    /// The dragged app has been carried out of the folder (as a real drag the Dock can take);
-    /// its spot stays empty until it comes back or goes into the Dock.
-    @Published var dragOutside = false
+    /// A separate window carries this icon across panel and screen boundaries.
+    @Published var dragging: String?
+    @Published var closing = false
+    @Published var transferPresentation = false
     /// An app dragged from the Dock is over this folder: letting go adds it.
     @Published var dropTargeted = false
 
@@ -89,8 +88,6 @@ struct FolderMetrics: Equatable {
     let pages: Int
     /// Wide enough to hide the Dock's name label for this folder behind the popup.
     let minBodyWidth: CGFloat
-    /// Largest icon scale under the pointer (from Settings), 1 when magnification is off.
-    let magnification: CGFloat
     /// Names under the icons (Launchpad style) instead of running indicators.
     let showsNames: Bool
     /// Space between columns: the Dock's gap, or wider so names fit when they're shown.
@@ -115,12 +112,11 @@ struct FolderMetrics: Equatable {
     static let marginTop: CGFloat = 50
     static let marginBottom: CGFloat = 14
 
-    init(iconSize: CGFloat, dockPitch: CGFloat, appCount: Int, minBodyWidth: CGFloat, magnification: CGFloat,
+    init(iconSize: CGFloat, dockPitch: CGFloat, appCount: Int, minBodyWidth: CGFloat,
          showsNames: Bool = false, pageSize: Int = 9) {
         self.iconSize = iconSize
         self.gap = max(2, dockPitch - iconSize)
         self.minBodyWidth = minBodyWidth
-        self.magnification = magnification
         self.showsNames = showsNames
         let labelWidth = ceil(max(iconSize * 1.3, iconSize + 18))
         columnGap = showsNames ? max(gap, labelWidth + 4 - iconSize) : gap
@@ -136,8 +132,8 @@ struct FolderMetrics: Equatable {
     var artworkInset: CGFloat { iconSize * 100 / 1024 }
     /// Visible space between two icons' artwork, which the Dock also uses as its padding.
     var visibleGap: CGFloat { gap + artworkInset * 2 }
-    /// Extra room so magnified icons, as they spread apart, stay clear of the glass edge.
-    var magnificationRoom: CGFloat { magnification > 1 ? ceil((magnification - 1) * iconSize * 0.5) + 2 : 0 }
+    /// Keep the grid fixed when the Dock slider changes or the cursor crosses a row.
+    var magnificationRoom: CGFloat { ceil(iconSize * 0.12) }
     /// Glass edge → icon image edge: the Dock's visible spacing, plus room to magnify.
     var padding: CGFloat { visibleGap - artworkInset + magnificationRoom }
     var pitch: CGFloat { iconSize + gap }
@@ -148,7 +144,7 @@ struct FolderMetrics: Equatable {
     var labelHeight: CGFloat { showsNames ? ceil(labelFontSize * 1.3) : 0 }
     var labelWidth: CGFloat { iconSize + columnGap - 4 }
     /// Icon image bottom → label top (the label tucks into the icon's transparent margin).
-    var labelSpacing: CGFloat { 2 - artworkInset }
+    var labelSpacing: CGFloat { 2 - artworkInset + (showsNames ? magnificationRoom : 0) }
     /// An app's icon plus its name.
     var cellHeight: CGFloat { showsNames ? iconSize + labelSpacing + labelHeight : iconSize }
     var columnPitch: CGFloat { iconSize + columnGap }
@@ -186,61 +182,24 @@ struct FolderMetrics: Equatable {
         return CGPoint(x: icon.x, y: icon.y - iconSize / 2 + cellHeight / 2)
     }
 
-    /// Dock-style magnification for one page: icons grow toward the pointer and push their
-    /// neighbours apart (like the Dock's row spreading), with the spot under the pointer staying put.
-    /// Returns each icon's centre and scale, in body coordinates.
-    func magnifiedLayout(count: Int, pointer: CGPoint?, amount: CGFloat) -> [(center: CGPoint, scale: CGFloat)] {
-        let rest = (0..<count).map { (cellCenter($0), CGFloat(1)) }
-        guard let pointer, amount > 0.001, magnification > 1, count > 0 else { return rest }
-        let growth = (magnification - 1) * amount
-        let radius = max(columnPitch, rowPitch) * 1.6
-        func weight(_ d: CGFloat) -> CGFloat { d < radius ? (cos(d / radius * .pi) + 1) / 2 : 0 }
+    /// Hit-test the resting icon, matching ClickCatcher. A zoomed image must
+    /// never claim a neighbour's click or create a hover loop at an edge.
+    func iconSlot(at point: CGPoint, count: Int) -> Int? {
+        guard count > 0, point.x >= 0, point.y >= 0,
+              point.x < bodyWidth, point.y < stripHeight else { return nil }
+        let first = iconCenter(0)
+        let column = Int(((point.x - first.x) / columnPitch).rounded())
+        let row = Int(((point.y - first.y) / rowPitch).rounded())
+        guard column >= 0, column < columns, row >= 0, row < rows else { return nil }
+        let index = row * columns + column
+        guard index < count, iconRect(index).contains(point) else { return nil }
+        return index
+    }
 
-        let columnCount = min(count, columns)
-        let rowCount = Int(ceil(Double(count) / Double(columns)))
-        let columnCenters = (0..<columnCount).map { cellCenter($0).x }
-        let rowCenters = (0..<rowCount).map { cellCenter($0 * columns).y }
-        let columnWeights = columnCenters.map { weight(abs($0 - pointer.x)) }
-        let rowWeights = rowCenters.map { weight(abs($0 - pointer.y)) }
-
-        // Each column (row) widens by its largest magnified icon, then the line is laid out so
-        // the pointer keeps its place within it, exactly like the Dock's row.
-        func spread(_ centers: [CGFloat], _ weights: [CGFloat], across: CGFloat, at position: CGFloat,
-                    size: CGFloat, gap: CGFloat) -> [CGFloat] {
-            let pitch = size + gap
-            let sizes = weights.map { size * (1 + growth * $0 * across) }
-            let start0 = centers[0] - size / 2
-            let u = min(max((position - start0) / pitch, 0), CGFloat(centers.count))
-            let whole = min(Int(u), centers.count - 1)
-            var before: CGFloat = 0
-            for i in 0..<whole { before += sizes[i] + gap }
-            before += (u - CGFloat(whole)) * (sizes[whole] + gap)
-            var x = start0 + u * pitch - before
-            var placed = sizes.map { size -> CGFloat in
-                defer { x += size + gap }
-                return x + size / 2
-            }
-            // Stay inside the room the popup leaves for magnification: shift (or, if it can't
-            // fit, centre) the line rather than pushing icons past the glass.
-            let minEdge = start0 - magnificationRoom
-            let maxEdge = centers[centers.count - 1] + size / 2 + magnificationRoom
-            let first = placed[0] - sizes[0] / 2
-            let last = placed[placed.count - 1] + sizes[sizes.count - 1] / 2
-            var shift: CGFloat = 0
-            if last - first > maxEdge - minEdge { shift = (minEdge + maxEdge - first - last) / 2 }
-            else if first < minEdge { shift = minEdge - first }
-            else if last > maxEdge { shift = maxEdge - last }
-            if shift != 0 { placed = placed.map { $0 + shift } }
-            return placed
-        }
-        let xs = spread(columnCenters, columnWeights, across: rowWeights.max() ?? 0, at: pointer.x,
-                        size: iconSize, gap: columnGap)
-        let ys = spread(rowCenters, rowWeights, across: columnWeights.max() ?? 0, at: pointer.y,
-                        size: cellHeight, gap: gap)
-        return (0..<count).map { index in
-            let column = index % columns, row = index / columns
-            return (CGPoint(x: xs[column], y: ys[row]), 1 + growth * columnWeights[column] * rowWeights[row])
-        }
+    func iconRect(_ slot: Int, scale: CGFloat = 1) -> CGRect {
+        let center = iconCenter(slot)
+        let side = iconSize * scale
+        return CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
     }
 }
 
@@ -328,17 +287,16 @@ struct FolderPanelView: View {
                 .padding(.top, FolderMetrics.marginTop)
                 .padding(.bottom, FolderMetrics.marginBottom)
 
-            // The icon being dragged, lifted above everything and free to leave the folder's edges.
-            if let dragging = model.dragging, !model.dragOutside, let app = model.apps.first(where: { $0.id == dragging.id }) {
-                Image(nsImage: app.icon)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: m.iconSize, height: m.iconSize)
-                    .scaleEffect(model.dragLifted ? 1.12 : 1)
-                    .shadow(color: .black.opacity(model.dragLifted ? 0.3 : 0), radius: 8, y: 4)
-                    .position(x: bodyOrigin.x + dragging.location.x, y: bodyOrigin.y + dragging.location.y)
+            if let label = model.hoverLabel, model.isPresented, model.dragging == nil {
+                let width = min(DockLabel.width(for: label.name), size.width - 12)
+                let center = bodyOrigin.x + label.icon.midX
+                NameLabel(text: label.name, width: width)
+                    .position(x: max(width / 2 + 6, min(center, size.width - width / 2 - 6)),
+                              y: bodyOrigin.y + label.icon.minY - (DockLabel.height + DockLabel.pointerHeight) / 2)
                     .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
+
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
@@ -354,9 +312,8 @@ struct FolderPanelView: View {
         return VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 0) {
                 ForEach(0..<m.pages, id: \.self) { page in
-                    PageGrid(apps: apps(on: page), metrics: m, model: model,
-                             pointer: page == model.page && model.isSettled ? model.pointer : nil,
-                             amount: model.magnificationAmount)
+                    PageGrid(apps: apps(on: page), metrics: m, model: model, liftedPath: model.dragging,
+                             scales: page == model.page && model.isSettled ? model.iconScales : [])
                         .frame(width: m.bodyWidth, height: m.stripHeight, alignment: .topLeading)
                 }
             }
@@ -384,7 +341,7 @@ struct FolderPanelView: View {
         .animation(.easeOut(duration: 0.15), value: model.dropTargeted)
         // Settles out of the callout arrow with a short slide and subtle scale. Reduce Motion
         // keeps the popup in place and only changes its opacity.
-        .scaleEffect(model.isPresented || reduceMotion ? 1 : FolderPopupMotion.closedScale,
+        .scaleEffect(model.isPresented || model.closing || model.transferPresentation || reduceMotion ? 1 : FolderPopupMotion.closedScale,
                      anchor: arrowAnchor(m))
         .offset(presentationOffset)
         .opacity(model.isPresented ? 1 : 0)
@@ -448,10 +405,9 @@ struct FolderPanelView: View {
         }
     }
 
-    /// The closed state moves a short distance toward the callout arrow. Reduce Motion keeps the
-    /// popup in place and only fades it.
+    /// Only the entrance slides. A closing panel fades at its last shown height.
     private var presentationOffset: CGSize {
-        guard !model.isPresented, !reduceMotion else { return .zero }
+        guard !model.closing, !model.transferPresentation, !model.isPresented, !reduceMotion else { return .zero }
         let distance = FolderPopupMotion.slideDistance
         switch model.arrowEdge {
         case .bottom: return CGSize(width: 0, height: distance)
@@ -466,21 +422,20 @@ private struct PageGrid: View {
     let apps: [FolderApp]
     let metrics: FolderMetrics
     let model: FolderPanelModel
-    let pointer: CGPoint?
-    let amount: CGFloat
+    let liftedPath: String?
+    let scales: [CGFloat]
 
     var body: some View {
-        let layout = metrics.magnifiedLayout(count: apps.count, pointer: pointer, amount: pointer == nil ? 0 : amount)
         ZStack(alignment: .topLeading) {
             ForEach(Array(apps.enumerated()), id: \.element.id) { index, app in
                 // The dragged icon is drawn floating above the folder (so it can go anywhere); its
                 // cell stays here invisibly, still tracking the press.
-                let lifted = model.dragging?.id == app.id
-                AppCell(app: app, metrics: metrics, model: model)
-                    .scaleEffect(layout[index].scale)
+                let lifted = liftedPath == app.id
+                let scale = scales.indices.contains(index) ? scales[index] : 1
+                AppCell(app: app, metrics: metrics, model: model, iconScale: scale)
                     .opacity(lifted ? 0 : 1)
-                    .zIndex(Double(layout[index].scale))
-                    .position(layout[index].center)
+                    .zIndex(Double(scale))
+                    .position(metrics.cellCenter(index))
             }
         }
         .frame(width: metrics.bodyWidth, height: metrics.stripHeight, alignment: .topLeading)
@@ -491,6 +446,7 @@ private struct AppCell: View {
     let app: FolderApp
     let metrics: FolderMetrics
     let model: FolderPanelModel
+    let iconScale: CGFloat
     @State private var pressed = false
     @Environment(\.colorScheme) private var scheme
 
@@ -509,8 +465,11 @@ private struct AppCell: View {
         }
         .frame(width: metrics.iconSize, height: metrics.cellHeight, alignment: .top)
         // A dragged app's landing spot: faint, and not clickable.
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(app.name)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { if !app.isPreview { model.onOpen(app) } }
         .opacity(app.isPreview ? 0.45 : 1)
-        .scaleEffect(app.isPreview ? 0.9 : 1)
         .allowsHitTesting(!app.isPreview)
         .animation(.spring(response: 0.3, dampingFraction: 0.8), value: app.isPreview)
     }
@@ -519,6 +478,8 @@ private struct AppCell: View {
         Image(nsImage: app.icon)
             .resizable()
             .interpolation(.high)
+            // Draw the image at its displayed resolution inside a fixed hit area.
+            .frame(width: metrics.iconSize * iconScale, height: metrics.iconSize * iconScale)
             .frame(width: metrics.iconSize, height: metrics.iconSize)
             .brightness(pressed ? -0.25 : 0)
             // Running indicator, placed like the Dock's: centred in the gap under the artwork.

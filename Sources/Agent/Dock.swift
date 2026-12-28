@@ -38,22 +38,22 @@ enum DockGeometry {
         (pref("tilesize") as? NSNumber).map { CGFloat($0.doubleValue) }
     }
 
-    /// Share of the Dock's magnification used inside folders, where icons sit in a tight grid.
-    static let folderMagnificationShare: CGFloat = 0.5
-
-    /// Folders always magnify at least this much while Magnification is on (the Dock's slider can
-    /// be set below the icon size, where the Dock itself stops magnifying).
-    static let folderMagnificationFloor: CGFloat = 0.08
-
     static var dockMagnifies: Bool { (pref("magnification") as? NSNumber)?.boolValue == true }
 
-    /// Starting strength for folder magnification: a proportion of the Dock's own Magnification
-    /// slider (until it's set in Settings).
-    static var defaultFolderGrowth: CGFloat {
-        let tile = tileSize ?? 48
-        let large = (pref("largesize") as? NSNumber).map { CGFloat($0.doubleValue) } ?? tile
-        let dockGrowth = max(large / tile - 1, 0)
-        return min(max(dockGrowth * folderMagnificationShare, folderMagnificationFloor), 0.3)
+    /// Read both sizes from the same preferences refresh as the Dock switch.
+    static var folderScale: CGFloat {
+        guard dockMagnifies else { return 1 }
+        func size(_ key: String) -> CGFloat? {
+            (CFPreferencesCopyAppValue(key as CFString, "com.apple.dock" as CFString) as? NSNumber)
+                .map { CGFloat($0.doubleValue) }
+        }
+        return folderScale(tile: size("tilesize") ?? 48, large: size("largesize") ?? 0)
+    }
+
+    /// Compress large Dock ratios smoothly so one icon fits among fixed neighbours.
+    static func folderScale(tile: CGFloat, large: CGFloat) -> CGFloat {
+        guard tile.isFinite, large.isFinite, tile > 0, large > tile else { return 1 }
+        return 1 + 0.31 * (1 - exp(-1.65 * (large / tile - 1)))
     }
 }
 

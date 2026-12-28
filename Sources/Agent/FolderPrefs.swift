@@ -16,11 +16,11 @@ enum FolderPrefs {
         set { defaults.set(newValue, forKey: "openOnHover"); FolderHover.shared.update() }
     }
 
-    /// How many apps fit on one page of a folder: 3, 6, 9 or 16.
-    static let pageSizes = [3, 6, 9, 16]
+    /// The app limit per folder, also used to page through older oversized folders.
+    static let pageSizes = FolderCapacity.sizes
     static var appsPerPage: Int {
-        get { let value = defaults.integer(forKey: "appsPerPage"); return pageSizes.contains(value) ? value : 9 }
-        set { defaults.set(newValue, forKey: "appsPerPage") }
+        get { FolderCapacity.limit }
+        set { FolderCapacity.limit = newValue }
     }
 
     private static let dockIconDisplayModeKey = "dockIconDisplayMode"
@@ -56,20 +56,31 @@ enum FolderPrefs {
     static var iconSize: CGFloat { customIconSize ?? dockIconSize }
     static let iconSizeRange: ClosedRange<CGFloat> = 32...128
 
-    /// Whether icons grow under the pointer. Starts out matching the Dock's Magnification setting.
-    static var magnifies: Bool {
-        get { (defaults.object(forKey: "magnify") as? NSNumber)?.boolValue ?? DockGeometry.dockMagnifies }
-        set { defaults.set(newValue, forKey: "magnify") }
+    /// Following the Dock leaves the user's previous manual switch and slider intact.
+    static var followsDockMagnification: Bool {
+        get { (defaults.object(forKey: "followsDockMagnification") as? NSNumber)?.boolValue ?? true }
+        set { defaults.set(newValue, forKey: "followsDockMagnification") }
     }
 
-    /// How much bigger the icon under the pointer gets (0.2 = 20% bigger).
-    static var magnification: CGFloat {
-        get { (defaults.object(forKey: "magnification") as? NSNumber).map { CGFloat($0.doubleValue) } ?? DockGeometry.defaultFolderGrowth }
-        set { defaults.set(Double(newValue), forKey: "magnification") }
+    static var magnifies: Bool {
+        get { (defaults.object(forKey: "magnify") as? NSNumber)?.boolValue ?? true }
+        set { defaults.set(newValue, forKey: "magnify") }
     }
 
     static let magnificationRange: ClosedRange<CGFloat> = 0.05...0.5
 
-    /// Largest icon scale under the pointer; 1 when magnification is off.
-    static var magnificationScale: CGFloat { magnifies ? 1 + magnification : 1 }
+    /// Manual growth as a fraction of the resting icon size.
+    static var magnification: CGFloat {
+        get {
+            guard let value = defaults.object(forKey: "magnification") as? NSNumber,
+                  value.doubleValue.isFinite else { return 0.2 }
+            return min(magnificationRange.upperBound, max(magnificationRange.lowerBound, CGFloat(value.doubleValue)))
+        }
+        set { defaults.set(Double(newValue), forKey: "magnification") }
+    }
+
+    static var magnificationScale: CGFloat {
+        if followsDockMagnification { return DockGeometry.folderScale }
+        return magnifies ? 1 + magnification : 1
+    }
 }

@@ -3,6 +3,7 @@ import AppKit
 /// Builds the small per-folder apps that live in the Dock, and keeps their tile images current.
 enum StubManager {
     private static let classPlaceholder = "DFTile_ZZZZZZZZZZZZZZZZ"
+    private static var pendingTiles: [String: DispatchWorkItem] = [:]
     private static var allTilesRefreshGeneration = 0
     private static var allTilesRefreshDelay: DispatchWorkItem?
 
@@ -107,14 +108,37 @@ enum StubManager {
     }
 
     static func remove(_ folder: Folder) {
-        stopIndicator(folder)
-        LSRegisterURL(folder.stubURL as CFURL, false)
-        try? FileManager.default.removeItem(at: folder.stubURL)
-        try? FileManager.default.removeItem(at: DFShared.tileImageURL(for: folder.tileKey))
+        pendingTiles.removeValue(forKey: folder.id)?.cancel()
+        // Dock removal finishes asynchronously. A new folder can already own
+        // the released slot or stub name by the time this callback runs.
+        let others = FolderStore.shared.folders.filter { $0.id != folder.id }
+        if !others.contains(where: { $0.tileKey == folder.tileKey }) {
+            stopIndicator(folder)
+            try? FileManager.default.removeItem(at: DFShared.tileImageURL(for: folder.tileKey))
+        }
+        if !others.contains(where: { $0.stubName.caseInsensitiveCompare(folder.stubName) == .orderedSame }) {
+            LSRegisterURL(folder.stubURL as CFURL, false)
+            try? FileManager.default.removeItem(at: folder.stubURL)
+        }
+    }
+
+    /// Coalesce repeated edits and keep PNG encoding out of the landing animation.
+    /// Resolve by ID at execution time: another folder may already own the same tile slot.
+    static func scheduleTileRefresh(_ folder: Folder) {
+        let id = folder.id
+        pendingTiles.removeValue(forKey: id)?.cancel()
+        let work = DispatchWorkItem {
+            pendingTiles.removeValue(forKey: id)
+            guard let current = FolderStore.shared.folder(id: id) else { return }
+            refreshTile(current)
+        }
+        pendingTiles[id] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.20, execute: work)
     }
 
     /// Re-renders the folder's tile image and tells its Dock plug-in to redraw.
     static func refreshTile(_ folder: Folder) {
+        pendingTiles.removeValue(forKey: folder.id)?.cancel()
         try? FileManager.default.createDirectory(at: DFShared.tilesDirectory, withIntermediateDirectories: true)
         if let png = TileRenderer.pngData(
             apps: folder.availableAppURLs,

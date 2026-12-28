@@ -27,6 +27,7 @@ final class SettingsModel: ObservableObject {
         didSet {
             guard oldValue != appsPerPage else { return }
             FolderPrefs.appsPerPage = appsPerPage
+            FolderPanelController.shared.reload()
             StubManager.refreshAllTiles()
         }
     }
@@ -40,10 +41,21 @@ final class SettingsModel: ObservableObject {
     @Published var iconSize = Double(FolderPrefs.iconSize) {
         didSet { if abs(iconSize - Double(FolderPrefs.iconSize)) > 0.01 { FolderPrefs.customIconSize = CGFloat(iconSize) } }
     }
-    @Published var magnifies = FolderPrefs.magnifies { didSet { FolderPrefs.magnifies = magnifies } }
+    @Published var followsDockMagnification = FolderPrefs.followsDockMagnification {
+        didSet {
+            if followsDockMagnification != FolderPrefs.followsDockMagnification {
+                FolderPrefs.followsDockMagnification = followsDockMagnification
+            }
+        }
+    }
+    @Published var magnifies = FolderPrefs.magnifies {
+        didSet { if magnifies != FolderPrefs.magnifies { FolderPrefs.magnifies = magnifies } }
+    }
     @Published var opensOnHover = FolderPrefs.opensOnHover { didSet { FolderPrefs.opensOnHover = opensOnHover } }
     @Published var magnification = Double(FolderPrefs.magnification) {
-        didSet { FolderPrefs.magnification = CGFloat(magnification) }
+        didSet {
+            if CGFloat(magnification) != FolderPrefs.magnification { FolderPrefs.magnification = CGFloat(magnification) }
+        }
     }
 
     var usesDockIconSize: Bool { FolderPrefs.customIconSize == nil }
@@ -81,7 +93,11 @@ final class SettingsModel: ObservableObject {
         if appsPerPage != FolderPrefs.appsPerPage { appsPerPage = FolderPrefs.appsPerPage }
         if dockIconDisplayMode != FolderPrefs.dockIconDisplayMode { dockIconDisplayMode = FolderPrefs.dockIconDisplayMode }
         if showsNames != FolderPrefs.showsNames { showsNames = FolderPrefs.showsNames }
+        if followsDockMagnification != FolderPrefs.followsDockMagnification {
+            followsDockMagnification = FolderPrefs.followsDockMagnification
+        }
         if magnifies != FolderPrefs.magnifies { magnifies = FolderPrefs.magnifies }
+        if magnification != Double(FolderPrefs.magnification) { magnification = Double(FolderPrefs.magnification) }
         accessibilityAllowed = AXIsProcessTrusted()
         appManagementAllowed = Permissions.appManagement
         if case .folder(let id) = selection, folder(id) == nil { selection = folders.first.map { .folder($0.id) } ?? .general }
@@ -175,7 +191,9 @@ private extension DockIconDisplayMode {
         switch self {
         case .preview:
             return "Always 2 columns"
-        case .cappedGrid, .all:
+        case .cappedGrid:
+            return "Uses \(openFolderColumns) columns unless the folder exceeds the selected grid."
+        case .all:
             return "Uses the same \(openFolderColumns) columns as the open folder."
         }
     }
@@ -388,15 +406,20 @@ private struct FolderDetailView: View {
                     }
                 } header: {
                     HStack {
-                        Text("Apps")
+                        Text("Apps (\(folder.apps.count)/\(model.appsPerPage))")
                         Spacer()
                         Button { FolderActions.chooseApps(for: folderID) } label: {
                             Image(systemName: "plus")
                         }
                         .buttonStyle(.borderless)
-                        .help("Add Apps")
+                        .disabled(folder.apps.count >= model.appsPerPage)
+                        .help(folder.apps.count >= model.appsPerPage ? "Folder Full" : "Add Apps")
                     }
                 } footer: {
+                    if folder.apps.count >= model.appsPerPage {
+                        Text("Folder full. Free up a space before adding another app.")
+                            .foregroundStyle(.secondary)
+                    }
                     Text(dockIconFooter(for: folder))
                         .foregroundStyle(.secondary)
                 }
@@ -594,11 +617,16 @@ private struct GeneralView: View {
             }
 
             Section {
-                Picker("Apps per page", selection: $model.appsPerPage) {
+                Picker("Apps per folder", selection: $model.appsPerPage) {
                     ForEach(FolderPrefs.pageSizes, id: \.self) { size in
                         let grid = FolderMetrics.grid(forPageSize: size)
                         Text("\(size)  (\(grid.columns) × \(grid.rows))").tag(size)
                     }
+                }
+                if model.folders.contains(where: { $0.apps.count > model.appsPerPage }) {
+                    Text("Folders over the limit keep all their apps on extra pages. You can add apps again when there’s space.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Picker("Dock icon", selection: $model.dockIconDisplayMode) {
                     ForEach(DockIconDisplayMode.allCases, id: \.self) { mode in
@@ -647,15 +675,19 @@ private struct GeneralView: View {
                 } maximumValueLabel: {
                     Text("Large")
                 }
-                Toggle("Magnification", isOn: $model.magnifies)
-                if model.magnifies {
-                    Slider(value: $model.magnification,
-                           in: Double(FolderPrefs.magnificationRange.lowerBound)...Double(FolderPrefs.magnificationRange.upperBound)) {
-                        Text("Strength")
-                    } minimumValueLabel: {
-                        Text("Subtle")
-                    } maximumValueLabel: {
-                        Text("Strong")
+                Toggle("Follow Dock magnification", isOn: $model.followsDockMagnification)
+                    .help("Use the Dock’s magnification settings to gently enlarge only the icon under the pointer.")
+                if !model.followsDockMagnification {
+                    Toggle("Magnification", isOn: $model.magnifies)
+                    if model.magnifies {
+                        Slider(value: $model.magnification,
+                               in: Double(FolderPrefs.magnificationRange.lowerBound)...Double(FolderPrefs.magnificationRange.upperBound)) {
+                            Text("Strength")
+                        } minimumValueLabel: {
+                            Text("Subtle")
+                        } maximumValueLabel: {
+                            Text("Strong")
+                        }
                     }
                 }
             } header: {

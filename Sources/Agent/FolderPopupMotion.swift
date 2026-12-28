@@ -11,8 +11,11 @@ enum FolderPopupMotion {
     static let popupHitPadding: CGFloat = 8
     static let approachHorizontalPadding: CGFloat = 24
     static let exitGrace: TimeInterval = 0.28
+    static let dockPassGrace: TimeInterval = 0.15
     static let hoverExitGrace: TimeInterval = 0.32
-    static let hoverOpenDelay: TimeInterval = 0.18
+    // Two 40 ms samples give passing icons time to clear without making a stop feel slow.
+    static let hoverOpenDelay: TimeInterval = 0.075
+    static let iconHoverDelay: TimeInterval = 0.033
     static let hoverPollInterval: TimeInterval = 0.04
 
     static var reduceMotion: Bool {

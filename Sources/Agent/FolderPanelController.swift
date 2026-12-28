@@ -44,6 +44,8 @@ final class FolderPanelController: NSObject {
     }
 
     private let model = FolderPanelModel()
+    private var passive = false
+    private var incomingPath: String?
     private lazy var panel: FolderPanel = {
         let panel = FolderPanel()
         let host = NSHostingView(rootView: FolderPanelView(model: model))
@@ -54,6 +56,12 @@ final class FolderPanelController: NSObject {
 
     private(set) var folderID: String?
     private var holdingDock = false
+    private var hoverCandidate: (path: String, since: CFTimeInterval)?
+    private var hoverIdentifier = ""
+    private var iconMotion = IconHoverMotion()
+    private var iconLimit: CGFloat = 1
+    private var lastIconTick: CFTimeInterval?
+    private var lastPreferenceCheck: CFTimeInterval = 0
     private var observers: [NSObjectProtocol] = []
     private var runningObserver: NSObjectProtocol?
     private var displayLink: CADisplayLink?
@@ -62,9 +70,9 @@ final class FolderPanelController: NSObject {
     /// The folder's Dock tile and the live frame used for hit-testing and Dock holding.
     private var tileItem: DockItem?
     private var liveTileFrame: CGRect = .zero
-    /// The popup anchor stays frozen until the live tile restores its magnified size.
-    private var frozenTileState = FrozenTileAnchorState()
-    private var frozenTileFrame: CGRect? { frozenTileState.frozenTileFrame }
+    /// The panel follows a filtered frame. Hit testing always uses the live Dock tile.
+    private var follower = PopupTileFollower()
+    private var lastFrameTime: CFTimeInterval?
     private var liveTileMissingCount = 0
     private var dockPID: pid_t?
     private var openedOrientation = CoreDock.orientation
@@ -100,7 +108,7 @@ final class FolderPanelController: NSObject {
     var heldForDrop = false
     /// Opened by resting the pointer on its tile (Settings → Open folders on hover): it closes
     /// sooner once the pointer moves on, like the Dock's own hover.
-    var openedByHover = false
+    private var openedByHover = false
     /// Identifies the current presentation so stale close timers cannot order out a newer popup.
     private var presentationGeneration = 0
     /// After an app was dropped in: stays open (and holds the Dock) a moment so you see it land.
@@ -130,40 +138,84 @@ final class FolderPanelController: NSObject {
         show(folderID: folderID, item: item)
     }
 
-    func show(folderID: String, item: DockItem?) {
+    func showDropTarget(folderID: String, item: DockItem, urls: [URL], alignedTo source: CGRect? = nil) -> Bool {
+        guard let folder = FolderStore.shared.folder(id: folderID) else { return false }
+        let addition = FolderCapacity.Addition(urls, existing: folder.apps)
+        guard addition.rejectionLabel == nil else { return false }
+        show(folderID: folderID, item: item, incoming: addition.apps, alignedTo: source)
+        return self.folderID == folderID && heldForDrop
+    }
+
+    func dropBodyContains(_ point: CGPoint) -> Bool {
+        isOpen && bodyFrame.contains(point) && !isOverDock(point)
+    }
+
+    func show(folderID: String, item: DockItem?, viaHover: Bool = false, incoming: [URL] = [],
+              alignedTo source: CGRect? = nil) {
         guard let folder = FolderStore.shared.folder(id: folderID),
               let item = item ?? DockAX.shared.item(for: FolderActions.dockURL(for: folder)) else { return }
-        if isOpen { close(animated: false) }
-        stopFollowingTile()
+        // A short hop between neighbouring folders is one continuous movement.
+        // Keep the visible panel and its velocity instead of replaying the entrance.
+        let handoff = viaHover && openedByHover && isOpen && model.isPresented
+            && magnificationEnabled && !FolderPopupMotion.reduceMotion
+            && openedOrientation == CoreDock.orientation && !heldForDrop && model.dragging == nil
+            && hypot(item.frame.midX - liveTileFrame.midX, item.frame.midY - liveTileFrame.midY)
+                <= max(item.frame.width, item.frame.height) * 1.65
+        // AX enumeration and loading icons can outlast a fast pass over a tile.
+        // Prepare first, then validate the latest pointer before replacing the panel.
+        let dropping = !incoming.isEmpty
+        if !handoff && !dropping { DockAX.shared.dismissMenus() }
+        let pitch = dropping ? (dockPitch ?? FolderPrefs.dockIconSize + 2) :
+            (handoff ? dockPitch : DockAX.shared.restingPitch())
+        var apps = Self.apps(in: folder)
+        for url in incoming {
+            apps.append(FolderApp(url: url, name: Self.displayName(of: url),
+                                  icon: AppIconResolver.icon(for: url), isRunning: false, isPreview: true))
+        }
+        var openingFrame = item.frame
+        if viaHover {
+            openingFrame = AX.frame(item.element)
+            guard openingFrame.width > 0, openingFrame.height > 0,
+                  cocoa(openingFrame).insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation),
+                  NSEvent.pressedMouseButtons == 0 else { return }
+        }
+        if handoff {
+            clearIconHover()
+            releaseDock()
+        } else {
+            if isOpen { close(animated: false) }
+            stopWatching()
+        }
         presentationGeneration &+= 1
-        // Clicking a Dock icon closes any Dock menu that's open; so does opening a folder.
-        DockAX.shared.dismissMenus()
-
         self.folderID = folderID
-        dockPitch = DockAX.shared.restingPitch()
-        let apps = Self.apps(in: folder)
+        dockPitch = pitch
         model.metrics = metrics(for: apps.count, folderName: folder.name)
         model.labelWidth = DockLabel.width(for: folder.name)
         model.labelUnderneath = true   // opened from its tile: the Dock is showing its name
         model.apps = apps
         model.page = 0
         model.stripOffset = 0
-        model.pointer = nil
-        model.magnificationAmount = 0
-        model.hovering = false
+        resetIconMotion()
+        iconLimit = FolderPrefs.magnificationScale
+        lastPreferenceCheck = CACurrentMediaTime()
         model.dragging = nil
-        model.dragLifted = false
-        model.dragOutside = false
-        model.dropTargeted = false
-        outsideDrag = nil
-        landing = false
+        heldForDrop = dropping
+        model.dropTargeted = dropping
+        model.transferPresentation = source != nil
+        incomingPath = incoming.first?.path
+        showLandedUntil = .distantPast
         awaySince = nil
-        pointerEngaged = false
-        openedByHover = false
+        pointerEngaged = viaHover || dropping
+        openedByHover = viaHover
 
         tileItem = item
-        liveTileFrame = item.frame
-        frozenTileState.reset(bestOnTileFrame: item.frame)
+        liveTileFrame = openingFrame
+        if !handoff {
+            let anchor = PopupTileFollower.transferAnchor(destination: openingFrame, source: source,
+                                                           orientation: CoreDock.orientation)
+            follower.reset(to: anchor)
+            lastFrameTime = nil
+        }
         liveTileMissingCount = 0
         dockPID = dockProcessIdentifier()
         openedOrientation = CoreDock.orientation
@@ -171,27 +223,45 @@ final class FolderPanelController: NSObject {
         magnificationEnabled = DockGeometry.dockMagnifies
         refreshBarFrame()
         // Opened without the pointer on the Dock (e.g. from the stub): hold it right away.
-        if CoreDock.autoHideEnabled, !isOverDock(NSEvent.mouseLocation) { holdDock() }
+        if !passive, CoreDock.autoHideEnabled, !isOverDock(NSEvent.mouseLocation) { holdDock() }
 
         position()
-        model.isPresented = false
         panel.level = .popUpMenu
+        if handoff { return }
+        model.closing = false
+        model.isPresented = false
+        panel.ignoresMouseEvents = passive
         panel.alphaValue = 1
         panel.orderFrontRegardless()
+        let generation = presentationGeneration
         DispatchQueue.main.async {
+            guard self.isOpen, self.presentationGeneration == generation else { return }
             withAnimation(FolderPopupMotion.animation) { self.model.isPresented = true }
         }
-        startWatching()
+        if !passive { startWatching() }
     }
 
     /// Re-reads the open folder (after apps were added/removed or launched/quit).
     func reload() {
         guard let folderID else { return }
         guard let folder = FolderStore.shared.folder(id: folderID) else { close(); return }
-        let apps = Self.apps(in: folder)
+        clearIconHover()
+        if localDrag != nil || heldForDrop { return }
+        resetIconMotion()
+        let cached = Dictionary(model.apps.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let running = Self.runningAppPaths()
+        let apps = folder.availableAppURLs.map { url -> FolderApp in
+            var app = (incomingPath == nil ? nil : cached[url.path]) ?? FolderApp(url: url, name: Self.displayName(of: url),
+                                                      icon: AppIconResolver.icon(for: url), isRunning: false)
+            app.isRunning = running.contains(url.standardizedFileURL.path)
+            app.isPreview = false
+            return app
+        }
         let newMetrics = metrics(for: apps.count, folderName: folder.name)
         model.metrics = newMetrics
-        model.apps = apps
+        withAnimation(FolderPopupMotion.reduceMotion ? nil : .spring(response: 0.23, dampingFraction: 0.9)) {
+            model.apps = apps
+        }
         if model.page >= newMetrics.pages { model.page = newMetrics.pages - 1 }
         model.stripOffset = -CGFloat(model.page) * newMetrics.bodyWidth
         position()
@@ -206,64 +276,42 @@ final class FolderPanelController: NSObject {
 
     func close(animated: Bool = true) {
         guard isOpen else {
-            clearFrozenTile()
+            resetFollower()
             return
         }
         presentationGeneration &+= 1
         let generation = presentationGeneration
         heldForDrop = false
-        // If the pointer isn't on an auto-hiding Dock, the Dock is (about to be) sliding away:
-        // go with it, riding down on the tile and fading, rather than shrinking in place.
-        let withDock = animated && CoreDock.autoHideEnabled && !isOverDock(NSEvent.mouseLocation)
-        clearFrozenTile()
+        discardLocalDrag()
+        clearIconHover()
+        resetFollower()
         folderID = nil
-        GlassMenuController.shared.closeAll()
-        stopWatching(keepFollowingTile: withDock)
-        EventInterceptor.shared.setPanelFrame(nil)
-
+        incomingPath = nil
+        stopWatching()
+        if !passive {
+            GlassMenuController.shared.closeAll()
+            EventInterceptor.shared.setPanelFrame(nil)
+        }
+        panel.ignoresMouseEvents = true
+        model.closing = true
         if !animated {
             model.isPresented = false
             panel.orderOut(nil)
-        } else if withDock {
-            let duration = FolderPopupMotion.animationDuration
-            leavingUntil = Date().addingTimeInterval(duration)
-            withAnimation(FolderPopupMotion.animation) {
-                model.isPresented = false
-                model.magnificationAmount = 0
-                model.hovering = false
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
-                guard let self, !self.isOpen,
-                      self.presentationGeneration == generation else { return }
-                self.stopFollowingTile()
-                self.panel.orderOut(nil)
-            }
         } else {
-            let duration = FolderPopupMotion.animationDuration
-            withAnimation(FolderPopupMotion.animation) {
+            withAnimation(.easeOut(duration: FolderPopupMotion.animationDuration)) {
                 model.isPresented = false
-                model.pointer = nil
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
-                guard let self, !self.isOpen,
-                      self.presentationGeneration == generation else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + FolderPopupMotion.animationDuration) { [weak self] in
+                guard let self, !self.isOpen, self.presentationGeneration == generation else { return }
                 self.panel.orderOut(nil)
             }
         }
-        // An auto-hiding Dock slides away again (unless the pointer is on it).
         releaseDock()
     }
 
-    private var leavingUntil: Date?
-
-    private func stopFollowingTile() {
-        leavingUntil = nil
-        displayLink?.invalidate()
-        displayLink = nil
-    }
-
-    private func clearFrozenTile() {
-        frozenTileState.reset()
+    private func resetFollower() {
+        follower.reset()
+        lastFrameTime = nil
     }
 
     // MARK: Holding the Dock
@@ -298,13 +346,7 @@ final class FolderPanelController: NSObject {
     // MARK: Every frame: follow the tile, track the pointer
 
     @objc private func tick(_ link: CADisplayLink) {
-        // Leaving with the Dock: keep riding on the tile while the Dock slides away.
-        if !isOpen {
-            guard let until = leavingUntil, Date() < until, let tile = tileItem else { return }
-            let frame = AX.frame(tile.element)
-            if frame.width > 0 { liveTileFrame = frame; position() }
-            return
-        }
+        guard isOpen else { return }
         frameCount += 1
 
         let runningDockPID = dockProcessIdentifier()
@@ -312,35 +354,34 @@ final class FolderPanelController: NSObject {
             dockPID = runningDockPID
             holdingDock = false
             DockAX.shared.reset()
-            clearFrozenTile()
+            resetFollower()
         }
         let orientation = CoreDock.orientation
         if orientation != openedOrientation {
             openedOrientation = orientation
-            clearFrozenTile()
+            resetFollower()
         }
         if frameCount % 15 == 0 {
             let screens = ScreenConfiguration()
             if screens != openedScreens {
                 openedScreens = screens
-                clearFrozenTile()
+                resetFollower()
             }
         }
-        if frameCount % 30 == 0 {
+        if link.targetTimestamp - lastPreferenceCheck >= 0.5 {
+            lastPreferenceCheck = link.targetTimestamp
             magnificationEnabled = DockGeometry.dockMagnifies
+            iconLimit = FolderPrefs.magnificationScale
         }
-        if !magnificationEnabled {
-            clearFrozenTile()
-        }
-
         let hasLiveFrame = refreshLiveTileFrame()
         guard isOpen else { return }
         if frameCount % 10 == 0 { refreshBarFrame() }
-        if hasLiveFrame {
-            updateFrozenTileAnchor(at: NSEvent.mouseLocation)
-        }
+        let mouse = NSEvent.mouseLocation
+        if hasLiveFrame { updateTileFollower(at: mouse, link: link) }
         position()
-        trackPointer()
+        let dt = link.targetTimestamp - (lastIconTick ?? link.timestamp)
+        lastIconTick = link.targetTimestamp
+        trackPointer(at: mouse, elapsed: dt)
     }
 
     @discardableResult
@@ -356,7 +397,7 @@ final class FolderPanelController: NSObject {
 
         liveTileMissingCount += 1
         if liveTileMissingCount > 45 {
-            clearFrozenTile()
+            resetFollower()
             close(animated: false)
             return false
         }
@@ -373,44 +414,33 @@ final class FolderPanelController: NSObject {
         return true
     }
 
-    private func updateFrozenTileAnchor(at mouse: CGPoint) {
-        guard magnificationEnabled, liveTileFrame.width > 0, liveTileFrame.height > 0 else {
-            clearFrozenTile()
+    private func updateTileFollower(at mouse: CGPoint, link: CADisplayLink) {
+        guard magnificationEnabled else {
+            resetFollower()
             return
         }
-        let orientation = CoreDock.orientation
-        let onTile = cocoa(liveTileFrame).insetBy(dx: -2, dy: -2).contains(mouse)
-        let inPopup = popupFrame.insetBy(
-            dx: -FolderPopupMotion.popupHitPadding,
-            dy: -FolderPopupMotion.popupHitPadding
-        ).contains(mouse)
-        let approach = approachZone().contains(mouse)
-        let inMenu = GlassMenuController.shared.isOpen || GlassMenuController.shared.contains(mouse)
-        let dragging = model.dragging != nil || heldForDrop || Date() < showLandedUntil
-        let engaged = inPopup || approach || inMenu || dragging
-
-        _ = frozenTileState.update(
-            liveTileFrame: liveTileFrame,
-            isOnLiveTile: onTile,
-            isEngaged: engaged,
-            orientation: orientation
-        )
+        let now = link.targetTimestamp
+        let elapsed = lastFrameTime.map { now - $0 } ?? (now - link.timestamp)
+        lastFrameTime = now
+        let selecting = bodyFrame.contains(mouse) && !isOverDock(mouse)
+        let hold = GlassMenuController.shared.isOpen || model.dragging != nil || heldForDrop
+            || swiping || (selecting && NSEvent.pressedMouseButtons != 0)
+        follower.update(live: liveTileFrame, elapsed: elapsed, hold: hold,
+                        orientation: openedOrientation, selecting: selecting,
+                        reduceMotion: FolderPopupMotion.reduceMotion)
     }
 
-    private func trackPointer() {
-        let mouse = NSEvent.mouseLocation
+    private func trackPointer(at mouse: CGPoint, elapsed: TimeInterval) {
         let tile = cocoa(liveTileFrame)
         let menus = GlassMenuController.shared.isOpen
         let inMenu = GlassMenuController.shared.contains(mouse)
-        let inPopup = popupFrame.insetBy(
-            dx: -FolderPopupMotion.popupHitPadding,
-            dy: -FolderPopupMotion.popupHitPadding
-        ).contains(mouse)
-        let overPopupBody = popupFrame.contains(mouse)
         let onTile = tile.insetBy(dx: -2, dy: -2).contains(mouse)
         let overDock = isOverDock(mouse)
-        // Between the Dock and the popup, across the popup's width: on the way in or out.
-        let approach = approachZone().contains(mouse)
+        // The approach corridor and padded hit area overlap the Dock by a
+        // few points. Neither should retain a popup while crossing other tiles.
+        let inPopup = !overDock && popupContains(mouse)
+        let overPopupBody = !overDock && bodyFrame.contains(mouse)
+        let approach = !overDock && approachZone().contains(mouse)
         let dragging = model.dragging != nil || heldForDrop || Date() < showLandedUntil
 
         // The Dock draws its name labels in its own window, just below the popup. On the Dock over
@@ -426,8 +456,16 @@ final class FolderPanelController: NSObject {
         let labelShowing = onTile || holdingDock
         if model.labelUnderneath != labelShowing { model.labelUnderneath = labelShowing }
 
-        if model.dragging != nil { checkEdgeDwell() }
-        updateMagnification(inside: overPopupBody && !menus && !dragging, mouse: mouse)
+        if localDrag != nil && !systemDragging {
+            if NSEvent.pressedMouseButtons & 1 != 0 {
+                sampleDrag(at: mouse)
+                checkEdgeDwell()
+            } else if let ended = missingUpSince {
+                if CACurrentMediaTime() - ended > 0.15 { cancelDrag() }
+            } else { missingUpSince = CACurrentMediaTime() }
+        }
+        let interacting = overPopupBody && !menus && !dragging
+        updateIconHover(at: mouse, enabled: interacting && !swiping, elapsed: elapsed)
 
         // An auto-hiding Dock stays up by itself while the pointer is on it (and keeps
         // magnifying normally). Above it, in or on the way to the popup, hold it up.
@@ -453,7 +491,7 @@ final class FolderPanelController: NSObject {
             awaySince = nil
         } else if let since = awaySince {
             let grace = openedByHover
-                ? FolderPopupMotion.hoverExitGrace
+                ? (overDock ? FolderPopupMotion.dockPassGrace : FolderPopupMotion.hoverExitGrace)
                 : FolderPopupMotion.exitGrace
             if Date().timeIntervalSince(since) > grace, !inGracePeriod { close(); return }
         } else {
@@ -468,30 +506,78 @@ final class FolderPanelController: NSObject {
         }
     }
 
-    /// Like the Dock: magnification eases in when the pointer arrives and out when it leaves,
-    /// and follows the pointer smoothly in between. Updated every frame, never animated.
-    private func updateMagnification(inside: Bool, mouse: CGPoint) {
-        let actual = CGPoint(x: mouse.x - bodyFrame.minX, y: bodyFrame.maxY - mouse.y)
-        var pointer = model.pointer
-        if inside {
-            if let current = pointer, model.magnificationAmount > 0.05 {
-                pointer = CGPoint(x: current.x + (actual.x - current.x) * 0.5, y: current.y + (actual.y - current.y) * 0.5)
-            } else {
-                pointer = actual
-            }
-        }
-        var amount = model.magnificationAmount + ((inside ? 1 : 0) - model.magnificationAmount) * 0.22
-        if abs(amount - (inside ? 1 : 0)) < 0.01 { amount = inside ? 1 : 0 }
-        if amount == 0 { pointer = nil }
+    private func resetIconMotion() {
+        iconMotion.reset()
+        lastIconTick = nil
+        if !model.iconScales.isEmpty { model.iconScales = [] }
+    }
 
-        guard pointer != model.pointer || amount != model.magnificationAmount || inside != model.hovering else { return }
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            model.pointer = pointer
-            model.magnificationAmount = amount
-            model.hovering = inside
+    /// Resolve the target once per display frame, then drive the image and
+    /// name tag from the same scale. Window previews use the stable hit area.
+    private func updateIconHover(at mouse: CGPoint, enabled: Bool, elapsed: TimeInterval) {
+        let m = model.metrics
+        let start = model.page * m.perPage
+        let count = max(0, min(m.perPage, model.apps.count - start))
+        let interactive = enabled && model.isPresented && model.isSettled && bodyFrame.contains(mouse)
+        var target = interactive ? m.iconSlot(at: bodyPoint(mouse), count: count) : nil
+        if let slot = target, model.apps[start + slot].isPreview { target = nil }
+        let scales = iconMotion.update(target: target, count: count, maximumScale: iconLimit,
+                                       elapsed: elapsed, reduceMotion: FolderPopupMotion.reduceMotion)
+        if model.iconScales != scales {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { model.iconScales = scales }
         }
+        guard let slot = target, NSEvent.pressedMouseButtons == 0 else {
+            clearIconHover()
+            return
+        }
+        let app = model.apps[start + slot]
+        let now = CACurrentMediaTime()
+        if hoverCandidate?.path != app.id {
+            clearIconHover()
+            hoverCandidate = (app.id, now)
+        }
+        guard let candidate = hoverCandidate, now - candidate.since >= FolderPopupMotion.iconHoverDelay else { return }
+        let artwork = m.iconRect(slot, scale: scales[slot])
+        if model.hoverLabel == nil {
+            let hit = m.iconRect(slot)
+            let icon = CGRect(x: bodyFrame.minX + hit.minX, y: bodyFrame.maxY - hit.maxY,
+                              width: hit.width, height: hit.height)
+            model.hoverLabel = FolderHoverLabel(name: app.name, icon: artwork)
+            publishIconHover(app, icon: icon)
+        } else if model.hoverLabel?.icon != artwork {
+            model.hoverLabel = FolderHoverLabel(name: app.name, icon: artwork)
+        }
+    }
+
+    private func clearIconHover() {
+        guard hoverCandidate != nil || model.hoverLabel != nil || !hoverIdentifier.isEmpty else { return }
+        hoverCandidate = nil
+        model.hoverLabel = nil
+        setHoverIdentifier("")
+    }
+
+    private func publishIconHover(_ app: FolderApp, icon: CGRect) {
+        let path = app.url.standardizedFileURL.resolvingSymlinksInPath().path
+        guard let target = NSWorkspace.shared.runningApplications.first(where: {
+            !$0.isTerminated && $0.bundleURL?.standardizedFileURL.resolvingSymlinksInPath().path == path
+        }) else { return }
+        let values = [icon.minX, icon.minY, icon.width, icon.height,
+                      popupFrame.minX, popupFrame.minY, popupFrame.width, popupFrame.height]
+        let geometry = values.map { String(Double($0)) }.joined(separator: "|")
+        setHoverIdentifier("DockFoldersHover.v1|\(target.processIdentifier)|\(geometry)")
+    }
+
+    /// Only an invalidation signal crosses the notification bus. A preview
+    /// service must read the current window through Accessibility itself.
+    private func setHoverIdentifier(_ identifier: String) {
+        guard hoverIdentifier != identifier else { return }
+        hoverIdentifier = identifier
+        panel.setAccessibilityIdentifier(identifier)
+        DistributedNotificationCenter.default().postNotificationName(
+            Notification.Name("com.mylesdean.DockFolders.hoverChanged.v1"),
+            object: nil, userInfo: nil, deliverImmediately: true)
     }
 
     private func isOverDock(_ point: CGPoint) -> Bool {
@@ -530,10 +616,26 @@ final class FolderPanelController: NSObject {
 
     // MARK: Rearranging (press and drag an icon)
 
-    /// Where the pointer sits within the dragged icon, so it doesn't jump to the cursor.
-    private var dragGrab: CGSize = .zero
+    private struct LocalDrag {
+        let app: FolderApp
+        let source: String
+        let original: [FolderApp]
+        let page: Int
+        let grab: CGSize
+        let folders: [String: String]
+    }
+
+    private var localDrag: LocalDrag?
+    private lazy var sprite = FolderDragOverlay()
     private var dragMonitor: Any?
-    private var lastDragPoint: CGPoint?
+    private var lastDragEvent: NSEvent?
+    private var missingUpSince: CFTimeInterval?
+    private var route = FolderDragRoute.grid
+    private var routeSince: CFTimeInterval = 0
+    private var targetItem: DockItem?
+    private var targetPreview: FolderPanelController?
+    private var systemDragging = false
+    private var outsidePoint: CGPoint = .zero
     private var edgeDwellSince: Date?
     private var edgeDwellDirection = 0
     private var lastEdgeFlip = Date.distantPast
@@ -542,54 +644,155 @@ final class FolderPanelController: NSObject {
         CGPoint(x: screen.x - bodyFrame.minX, y: bodyFrame.maxY - screen.y)
     }
 
+    private func slotCenter(_ path: String) -> CGPoint? {
+        guard let index = model.apps.firstIndex(where: { $0.id == path }),
+              index / model.metrics.perPage == model.page else { return nil }
+        let local = model.metrics.iconCenter(index % model.metrics.perPage)
+        return CGPoint(x: bodyFrame.minX + local.x, y: bodyFrame.maxY - local.y)
+    }
+
     private func beginDrag(_ app: FolderApp, at screenPoint: CGPoint) {
-        guard model.dragging == nil, !landing, let index = model.apps.firstIndex(where: { $0.id == app.id }) else { return }
-        let point = bodyPoint(screenPoint)
-        let center = model.metrics.iconCenter(index % model.metrics.perPage)
-        dragGrab = CGSize(width: point.x - center.x, height: point.y - center.y)
-        model.dragging = (app.id, center)
-        withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
-            model.dragLifted = true
-            model.magnificationAmount = 0
-        }
-        // Follow the pointer from here on, wherever it goes (even past the popup's edges, or
-        // after the icon has moved to another page).
-        dragMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
-            guard let self else { return event }
-            if event.type == .leftMouseUp {
+        guard let folderID, localDrag == nil, !heldForDrop, !app.isPreview,
+              let center = slotCenter(app.id) else { return }
+        clearIconHover()
+        let grab = CGSize(width: screenPoint.x - center.x, height: screenPoint.y - center.y)
+        let folders = Dictionary(FolderStore.shared.folders.map {
+            (FolderActions.dockURL(for: $0).standardizedFileURL.resolvingSymlinksInPath().path, $0.id)
+        }, uniquingKeysWith: { first, _ in first })
+        localDrag = LocalDrag(app: app, source: folderID, original: model.apps, page: model.page,
+                              grab: grab, folders: folders)
+        let slot = model.metrics.iconSlot(at: bodyPoint(screenPoint), count: model.iconScales.count)
+        let liftScale = slot.map { model.iconScales[$0] } ?? 1
+        model.dragging = app.id
+        resetIconMotion()
+        route = .grid
+        routeSince = CACurrentMediaTime()
+        EventInterceptor.shared.watchDragEscape(true)
+        sprite.begin(icon: app.icon, size: model.metrics.iconSize, center: center, initialScale: liftScale)
+        dragMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp, .keyDown]) {
+            [weak self] event in
+            guard let self, self.localDrag != nil else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53 { self.cancelDrag() }
+            } else if event.type == .leftMouseUp {
                 self.endDrag()
             } else {
                 self.lastDragEvent = event
-                self.moveDrag(to: NSEvent.mouseLocation)
             }
             return event
         }
-        moveDrag(to: screenPoint)
+        sampleDrag(at: NSEvent.mouseLocation)
     }
 
-    private func moveDrag(to screenPoint: CGPoint) {
-        guard let dragging = model.dragging else { return }
-        lastDragPoint = screenPoint
-        let m = model.metrics
-        let pointer = bodyPoint(screenPoint)
-        let location = CGPoint(x: pointer.x - dragGrab.width, y: pointer.y - dragGrab.height)
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { model.dragging = (dragging.id, location) }
-
-        // Carried well out of the folder: it becomes a real drag, which the Dock can take.
-        if isFarOutside(pointer) {
-            handOffToSystemDrag()
-            return
+    /// One drag image follows the pointer across window edges. Only a changed
+    /// grid slot, hint or target invalidates SwiftUI content.
+    private func sampleDrag(at point: CGPoint, releasing: Bool = false) {
+        guard let drag = localDrag else { return }
+        let now = CACurrentMediaTime()
+        let center = CGPoint(x: point.x - drag.grab.width, y: point.y - drag.grab.height)
+        var found: DockItem?
+        var tile: String?
+        let onDock = isOverDock(point)
+        let nearBar = barFrame.insetBy(dx: -65, dy: -65).contains(point)
+        if onDock || (!bodyFrame.contains(point) && nearBar) {
+            let ax = CGPoint(x: point.x, y: primaryHeight - point.y)
+            if let item = DockAX.shared.item(at: ax), let url = item.url,
+               let id = drag.folders[url.standardizedFileURL.path] ?? drag.folders[url.standardizedFileURL.resolvingSymlinksInPath().path],
+               item.frame.insetBy(dx: -1, dy: -1).contains(ax) {
+                tile = id
+                found = item
+            }
         }
+        let preview = targetPreview.flatMap { panel in panel.folderID.map { (id: $0, frame: panel.popupFrame) } }
+        var next = FolderDragRoute.resolve(at: point, source: drag.source, body: bodyFrame, onDock: onDock,
+                                           tile: tile, preview: preview, orientation: openedOrientation,
+                                           iconSize: model.metrics.iconSize)
+        if let preview, !onDock && tile == nil && bridge(to: preview.frame).contains(point) {
+            next = .folder(preview.id)
+        }
+        // A release with no preceding removal hint is never destructive.
+        if releasing && next == .remove && route != .remove { next = .returnToSource }
+        if releasing && next == .dock && route != .dock { next = .returnToSource }
+        if next != route {
+            hideTargetPreview()
+            targetItem = nil
+            route = next
+            routeSince = now
+            edgeDwellDirection = 0
+            edgeDwellSince = nil
+        }
+        if let found, targetPreview == nil { targetItem = found }
+        var hint: String?
+        switch route {
+        case .grid:
+            if !systemDragging { reorder(drag.app, pointer: bodyPoint(point), location: bodyPoint(center)) }
+        case .folder(let id):
+            if let target = FolderStore.shared.folder(id: id) {
+                let addition = FolderCapacity.Addition([drag.app.url], existing: target.apps)
+                if let reason = addition.rejectionLabel {
+                    hint = reason
+                    hideTargetPreview()
+                } else if targetPreview == nil, let item = targetItem {
+                    hint = target.name
+                    if !releasing && now - routeSince >= 0.085 {
+                        let preview = FolderPanelController()
+                        preview.passive = true
+                        preview.dockPitch = dockPitch
+                        if preview.showDropTarget(folderID: id, item: item, urls: [drag.app.url],
+                                                  alignedTo: transferSource(for: item)) {
+                            targetPreview = preview
+                            panel.alphaValue = 0.12
+                            hint = nil
+                        }
+                    }
+                }
+            }
+        case .dock:
+            hint = "Move to Dock"
+            // Keep ordinary Dock insertion native, but don't hand off while
+            // simply crossing the space between two folders.
+            if !releasing && !systemDragging && now - routeSince >= 0.14 {
+                handOffToSystemDrag(drag, center: center)
+            }
+        case .remove: hint = "Remove from Folder"
+        case .returnToSource: break
+        }
+        if !systemDragging { sprite.move(center: center, hint: hint, matchSlot: targetPreview != nil) }
+    }
 
-        // Pushed against (or past) the folder's left or right edge: flip pages, like iOS.
+    private func transferSource(for item: DockItem) -> CGRect? {
+        guard openedOrientation == CoreDock.orientation, let screen = panel.screen else { return nil }
+        let target = cocoa(item.frame)
+        guard screen.frame.contains(CGPoint(x: target.midX, y: target.midY)) else { return nil }
+        return follower.frame ?? liveTileFrame
+    }
+
+    private func bridge(to popup: CGRect) -> CGRect {
+        switch openedOrientation {
+        case .bottom: return CGRect(x: popup.minX, y: barFrame.maxY, width: popup.width,
+                                    height: max(0, popup.minY - barFrame.maxY))
+        case .left: return CGRect(x: barFrame.maxX, y: popup.minY,
+                                  width: max(0, popup.minX - barFrame.maxX), height: popup.height)
+        case .right: return CGRect(x: popup.maxX, y: popup.minY,
+                                   width: max(0, barFrame.minX - popup.maxX), height: popup.height)
+        }
+    }
+
+    private func hideTargetPreview() {
+        guard let preview = targetPreview else { return }
+        preview.close(animated: false)
+        targetPreview = nil
+        panel.alphaValue = 1
+    }
+
+    private func reorder(_ app: FolderApp, pointer: CGPoint, location: CGPoint) {
+        let m = model.metrics
         let direction = pointer.x < 4 ? -1 : (pointer.x > m.bodyWidth - 4 ? 1 : 0)
-        if direction != edgeDwellDirection { edgeDwellDirection = direction; edgeDwellSince = direction == 0 ? nil : Date() }
-
-        // Make room once the icon is clearly over a spot on this page (not while it's between two,
-        // so the others don't jitter back and forth).
-        guard let from = model.apps.firstIndex(where: { $0.id == dragging.id }), model.isSettled else { return }
+        if direction != edgeDwellDirection {
+            edgeDwellDirection = direction
+            edgeDwellSince = direction == 0 ? nil : Date()
+        }
+        guard let from = model.apps.firstIndex(where: { $0.id == app.id }), model.isSettled else { return }
         let pageStart = model.page * m.perPage
         let onThisPage = from >= pageStart && from < pageStart + m.perPage
         let slots = min(m.perPage, model.apps.count - pageStart + (onThisPage ? 0 : 1))
@@ -599,144 +802,183 @@ final class FolderPanelController: NSObject {
             return hypot(c.x - location.x, c.y - location.y)
         }
         guard let nearest = (0..<slots).min(by: { distance($0) < distance($1) }),
-              distance(nearest) < m.pitch * 0.42 || !onThisPage else { return }
+              distance(nearest) < m.pitch * 0.45 || !onThisPage else { return }
         let to = min(pageStart + nearest, model.apps.count - 1)
         guard to != from else { return }
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-            let app = model.apps.remove(at: from)
-            model.apps.insert(app, at: to)
+        var apps = model.apps
+        apps.insert(apps.remove(at: from), at: to)
+        withAnimation(FolderPopupMotion.reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.89)) {
+            model.apps = apps
         }
     }
 
     private func checkEdgeDwell() {
-        guard model.dragging != nil, edgeDwellDirection != 0, let since = edgeDwellSince,
+        guard edgeDwellDirection != 0, let since = edgeDwellSince,
               Date().timeIntervalSince(since) > 0.35, Date().timeIntervalSince(lastEdgeFlip) > 0.75 else { return }
         let target = model.page + edgeDwellDirection
         guard target >= 0, target < model.metrics.pages else { return }
         lastEdgeFlip = Date()
         go(toPage: target)
-        // Once the new page has settled, carry the icon onto it.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { [weak self] in
-            guard let self, let point = self.lastDragPoint else { return }
-            self.moveDrag(to: point)
+    }
+
+    private func detachDrag() {
+        if localDrag != nil { EventInterceptor.shared.watchDragEscape(false) }
+        if let dragMonitor { NSEvent.removeMonitor(dragMonitor) }
+        dragMonitor = nil
+        lastDragEvent = nil
+        missingUpSince = nil
+        edgeDwellDirection = 0
+        edgeDwellSince = nil
+        systemDragging = false
+        localDrag = nil
+        targetItem = nil
+        hideTargetPreview()
+    }
+
+    private func discardLocalDrag() {
+        guard localDrag != nil || model.dragging != nil else { return }
+        detachDrag()
+        sprite.hide()
+        model.dragging = nil
+    }
+
+    func cancelDrag() {
+        guard let drag = localDrag else { return }
+        let native = systemDragging
+        detachDrag()
+        model.page = drag.page
+        model.stripOffset = -CGFloat(drag.page) * model.metrics.bodyWidth
+        withAnimation(FolderPopupMotion.reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.9)) {
+            model.apps = drag.original
+        }
+        if !native, let center = slotCenter(drag.app.id) {
+            land(drag.app.id, at: center)
+        } else { model.dragging = nil; sprite.hide() }
+    }
+
+    private func land(_ path: String, at center: CGPoint) {
+        model.dragging = path
+        let generation = presentationGeneration
+        sprite.land(at: center, size: model.metrics.iconSize) { [weak self] in
+            guard let self, generation == self.presentationGeneration,
+                  self.localDrag == nil, self.model.dragging == path else { return }
+            self.model.dragging = nil
         }
     }
 
-    // MARK: Dragging an app out of the folder
-
-    private var lastDragEvent: NSEvent?
-    /// An app carried out of the folder as a real drag, and the folder it came from.
-    private var outsideDrag: (app: FolderApp, folderID: String)?
-    /// Where that drag is (Cocoa screen coordinates).
-    private var outsidePoint: CGPoint = .zero
-
-    /// Past the folder's edge by more than a little (the sides allow room for pushing against
-    /// the edge to turn the page; the Dock side hands over almost at once).
-    private func isFarOutside(_ p: CGPoint) -> Bool {
-        let m = model.metrics
-        let sides: CGFloat = 44, other: CGFloat = 16, toDock: CGFloat = 6
-        let left = CoreDock.orientation == .left ? toDock : sides
-        let right = CoreDock.orientation == .right ? toDock : sides
-        let bottom = CoreDock.orientation == .bottom ? toDock : other
-        return p.x < -left || p.x > m.bodyWidth + right || p.y < -other || p.y > m.bodyHeight + bottom
+    private func endDrag() {
+        guard let drag = localDrag, !systemDragging else { return }
+        sampleDrag(at: NSEvent.mouseLocation, releasing: true)
+        completeDrag(drag)
     }
 
-    /// Hands the dragged icon over to a real drag of the app (as a link: never a copy or a move of
-    /// the app itself). Over the Dock, the Dock makes room and adds it where it's let go.
-    private func handOffToSystemDrag() {
-        guard let dragging = model.dragging, let event = lastDragEvent, let view = panel.contentView,
-              let folderID, let app = model.apps.first(where: { $0.id == dragging.id }) else { return }
+    private func completeDrag(_ drag: LocalDrag) {
+        switch route {
+        case .grid:
+            detachDrag()
+            saveOrder()
+            if let center = slotCenter(drag.app.id) { land(drag.app.id, at: center) }
+            else { model.dragging = nil; sprite.hide() }
+        case .folder(let id):
+            guard let target = FolderStore.shared.folder(id: id), let item = targetItem,
+                  FolderCapacity.Addition([drag.app.url], existing: target.apps).rejectionLabel == nil else {
+                cancelDrag()
+                return
+            }
+            let alreadyOpen = targetPreview != nil
+            let anchor = targetPreview?.follower.frame ?? transferSource(for: item)
+            detachDrag()
+            model.dragging = nil
+            guard showDropTarget(folderID: id, item: item, urls: [drag.app.url], alignedTo: anchor) else {
+                sprite.hide()
+                reload()
+                return
+            }
+            if alreadyOpen { model.isPresented = true }
+            heldForDrop = false
+            setDropTargeted(false)
+            if FolderActions.transfer(drag.app.url, from: drag.source, to: id) {
+                showDropLanded(continuingDrag: true)
+            } else { sprite.hide(); reload(); close() }
+        case .remove:
+            detachDrag()
+            model.dragging = nil
+            sprite.remove {}
+            FolderActions.removeApp(drag.app.url, from: drag.source, deleteIfEmpty: true)
+        case .dock:
+            detachDrag()
+            model.dragging = nil
+            sprite.remove {}
+            FolderActions.moveAppToDock(drag.app.url, from: drag.source)
+        case .returnToSource: cancelDrag()
+        }
+    }
+
+    // MARK: Native Dock insertion
+
+    private func handOffToSystemDrag(_ drag: LocalDrag, center: CGPoint) {
+        guard let event = lastDragEvent, event.type == .leftMouseDragged, let view = panel.contentView else { return }
         if let dragMonitor { NSEvent.removeMonitor(dragMonitor) }
         dragMonitor = nil
-        edgeDwellDirection = 0
-        edgeDwellSince = nil
-        lastDragPoint = nil
-        saveOrder()
-        outsideDrag = (app, folderID)
+        systemDragging = true
         outsidePoint = NSEvent.mouseLocation
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { model.dragOutside = true }
-
-        let size = model.metrics.iconSize * 1.12
-        let p = view.convert(event.locationInWindow, from: nil)
-        let center = CGPoint(x: p.x - dragGrab.width, y: p.y + (view.isFlipped ? -dragGrab.height : dragGrab.height))
-        let item = NSDraggingItem(pasteboardWriter: app.url as NSURL)
-        item.setDraggingFrame(NSRect(x: center.x - size / 2, y: center.y - size / 2, width: size, height: size),
-                              contents: app.icon)
+        sprite.hide()
+        let size = model.metrics.iconSize * 1.1
+        let local = view.convert(panel.convertPoint(fromScreen: center), from: nil)
+        let item = NSDraggingItem(pasteboardWriter: drag.app.url as NSURL)
+        item.setDraggingFrame(CGRect(x: local.x - size / 2, y: local.y - size / 2, width: size, height: size),
+                              contents: drag.app.icon)
         let session = view.beginDraggingSession(with: [item], event: event, source: self)
-        session.animatesToStartingPositionsOnCancelOrFail = true
+        session.animatesToStartingPositionsOnCancelOrFail = false
         session.draggingFormation = .none
     }
 
-    fileprivate func outsideDragMoved(to point: CGPoint) { outsidePoint = point }
+    fileprivate var outsideDragOperations: NSDragOperation {
+        systemDragging && isOverDock(outsidePoint) && route == .dock ? .link : []
+    }
 
-    /// Only a link, and only over the Dock: dropped anywhere else, nothing happens.
-    fileprivate var outsideDragOperations: NSDragOperation { isOverDock(outsidePoint) ? .link : [] }
-
-    fileprivate func finishOutsideDrag(at point: CGPoint, operation: NSDragOperation) {
-        guard let drag = outsideDrag else { return }
-        outsideDrag = nil
-        DockPrefs.noteDockEdited()   // dropped on the Dock: it adds the tile and saves that later
-        let url = drag.app.url
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            model.dragOutside = false
+    fileprivate func finishSystemDrag(at point: CGPoint, operation: NSDragOperation) {
+        guard let drag = localDrag else { return }
+        outsidePoint = point
+        sampleDrag(at: point, releasing: true)
+        guard NSEvent.pressedMouseButtons & 1 == 0 else { cancelDrag(); return }
+        if case .folder = route, operation.isEmpty {
+            systemDragging = false
+            completeDrag(drag)
+        } else if !operation.isEmpty, route == .dock, isOverDock(point) {
+            detachDrag()
             model.dragging = nil
-            model.dragLifted = false
+            DockPrefs.noteLivePin(drag.app.url, tile: DockPrefs.appTile(for: drag.app.url))
+            FolderActions.moveAppToDock(drag.app.url, from: drag.source)
+        } else {
+            cancelDrag()
         }
-        if !operation.isEmpty {
-            // The Dock took it and made its tile right where it was let go.
-            DockPrefs.noteLivePin(url, tile: DockPrefs.appTile(for: url))
-            FolderActions.moveAppToDock(url, from: drag.folderID)
-        } else if isOverDock(point) {
-            // Let go on the Dock but it didn't take the drop: kept now if it's running, otherwise
-            // added at the next quiet moment.
-            FolderActions.moveAppToDock(url, from: drag.folderID)
-        }
-        // Anywhere else it has slid back into its spot.
     }
 
     // MARK: Drops from the Dock
 
-    /// While an app dragged from the Dock is over this folder: shows it faintly where it will land
-    /// (after the folder's other apps) and slides to that page. `nil` takes the preview away.
-    func previewDrop(of url: URL?) { previewDrop(of: url.map { [$0] } ?? []) }
-
-    /// The same for several apps at once (a whole folder dragged onto this one).
+    #if DFTEST
     func previewDrop(of urls: [URL]) {
         guard isOpen, let folderID, let folder = FolderStore.shared.folder(id: folderID) else { return }
-        var apps = Self.apps(in: folder)
-        for url in urls where !folder.apps.contains(url.path) && FileManager.default.fileExists(atPath: url.path)
-            && !apps.contains(where: { $0.url.path == url.path }) {
-            apps.append(FolderApp(url: url, name: Self.displayName(of: url),
-                                  icon: AppIconResolver.icon(for: url), isRunning: false, isPreview: true))
-        }
-        let url = apps.first(where: \.isPreview)?.url
-        let m = metrics(for: apps.count, folderName: folder.name)
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
-            model.metrics = m
-            model.apps = apps
-        }
-        position()
-        let target: Int
-        if let url, let index = apps.firstIndex(where: { $0.url.path == url.path }) {
-            target = index / m.perPage
-        } else {
-            target = min(model.page, m.pages - 1)
-        }
-        guard target != model.page else { return }
-        // A beat after it opens, so you see it slide over.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard let self, self.isOpen else { return }
-            self.go(toPage: target)
-        }
+        let addition = FolderCapacity.Addition(urls, existing: folder.apps)
+        if let item = tileItem { _ = showDropTarget(folderID: folderID, item: item, urls: addition.apps) }
     }
+    #endif
 
     /// An app was just dropped in: stay open a moment so you see it in its spot.
-    func showDropLanded() {
-        showLandedUntil = Date().addingTimeInterval(1.3)
+    func showDropLanded(continuingDrag: Bool = false) {
+        pointerEngaged = true
+        showLandedUntil = Date().addingTimeInterval(0.32)
+        guard let path = incomingPath, let app = model.apps.first(where: { $0.id == path && !$0.isPreview }),
+              let destination = slotCenter(path) else {
+            if continuingDrag { sprite.hide() }
+            return
+        }
+        incomingPath = nil
+        if !continuingDrag || !sprite.isVisible {
+            sprite.begin(icon: app.icon, size: model.metrics.iconSize, center: NSEvent.mouseLocation)
+        }
+        land(path, at: destination)
     }
 
     /// Whether a point (Cocoa screen coordinates) is on the open popup.
@@ -751,47 +993,14 @@ final class FolderPanelController: NSObject {
         if model.dropTargeted != targeted { model.dropTargeted = targeted }
     }
 
-    /// True while a dropped icon glides into its spot.
-    private var landing = false
-
-    private func endDrag() {
-        guard let dragging = model.dragging, !landing else { return }
-        if let dragMonitor { NSEvent.removeMonitor(dragMonitor) }
-        dragMonitor = nil
-        edgeDwellDirection = 0
-        edgeDwellSince = nil
-        lastDragPoint = nil
-        saveOrder()
-
-        // Glide from wherever it was let go into its spot, settling back to normal size, then
-        // hand over to the icon in the grid.
-        var target = dragging.location
-        if let index = model.apps.firstIndex(where: { $0.id == dragging.id }) {
-            let slot = index - model.page * model.metrics.perPage
-            if (0..<model.metrics.perPage).contains(slot) { target = model.metrics.iconCenter(slot) }
-        }
-        landing = true
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
-            model.dragging = (dragging.id, target)
-            model.dragLifted = false
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in
-            guard let self else { return }
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { self.model.dragging = nil }
-            self.landing = false
-        }
-    }
-
     /// Saves the folder's new order (the Dock icon's 2×2 preview follows it).
     private func saveOrder() {
         guard let folderID, let folder = FolderStore.shared.folder(id: folderID) else { return }
-        let ordered = model.apps.map(\.url.path)
+        let ordered = model.apps.map(\.url.path).filter { folder.apps.contains($0) }
         let missing = folder.apps.filter { !ordered.contains($0) }   // apps not on disk keep their place at the end
         guard ordered + missing != folder.apps,
               let updated = FolderStore.shared.update(folderID, { $0.apps = ordered + missing }) else { return }
-        StubManager.refreshTile(updated)
+        StubManager.scheduleTileRefresh(updated)
     }
 
     // MARK: Paging (two-finger swipe follows your fingers, then snaps like iOS)
@@ -799,6 +1008,8 @@ final class FolderPanelController: NSObject {
     private func go(toPage page: Int) {
         let m = model.metrics
         let target = min(max(page, 0), m.pages - 1)
+        clearIconHover()
+        resetIconMotion()
         withAnimation(.spring(response: 0.38, dampingFraction: 0.86)) {
             model.page = target
             model.stripOffset = -CGFloat(target) * m.bodyWidth
@@ -807,7 +1018,7 @@ final class FolderPanelController: NSObject {
 
     private func handleScroll(_ event: NSEvent) {
         let m = model.metrics
-        guard m.pages > 1, !GlassMenuController.shared.isOpen else { return }
+        guard m.pages > 1, !GlassMenuController.shared.isOpen, localDrag == nil, !heldForDrop else { return }
         let width = m.bodyWidth
 
         // A classic mouse wheel: one notch, one page.
@@ -866,16 +1077,15 @@ final class FolderPanelController: NSObject {
         // Icons at the size chosen in Settings (the Dock's by default), spaced in proportion.
         let icon = FolderPrefs.customIconSize ?? dockIcon
         let pitch = icon + dockGap * icon / dockIcon
-        let magnification = FolderPrefs.magnificationScale
         let names = FolderPrefs.showsNames
         let pageSize = FolderPrefs.appsPerPage
         let probe = FolderMetrics(iconSize: icon, dockPitch: pitch, appCount: count,
-                                  minBodyWidth: 0, magnification: magnification, showsNames: names, pageSize: pageSize)
+                                  minBodyWidth: 0, showsNames: names, pageSize: pageSize)
         // Wide enough that the Dock's name label for this folder hides behind the straight part
         // of the popup's bottom edge.
         let minWidth = DockLabel.width(for: folderName) + probe.cornerRadius * 1.4
         return FolderMetrics(iconSize: icon, dockPitch: pitch, appCount: count,
-                             minBodyWidth: minWidth, magnification: magnification, showsNames: names, pageSize: pageSize)
+                             minBodyWidth: minWidth, showsNames: names, pageSize: pageSize)
     }
 
     private var primaryHeight: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
@@ -887,7 +1097,7 @@ final class FolderPanelController: NSObject {
     /// Puts the popup's pointer exactly where the Dock would put this tile's name label:
     /// just above the tile, riding up and down with magnification.
     private func position() {
-        let anchor = frozenTileFrame ?? liveTileFrame
+        let anchor = follower.frame ?? liveTileFrame
         guard anchor.width > 0, anchor.height > 0 else { return }
         let m = model.metrics
         let bodyW = m.bodyWidth, bodyH = m.bodyHeight
@@ -901,21 +1111,21 @@ final class FolderPanelController: NSObject {
         var glass: CGRect
         switch CoreDock.orientation {
         case .bottom:
-            model.arrowEdge = .bottom
+            if model.arrowEdge != .bottom { model.arrowEdge = .bottom }
             let tipX = tile.midX, tipY = tile.maxY - inset
             let bodyX = min(max(tipX - bodyW / 2, bounds.minX), bounds.maxX - bodyW)
             setArrowPosition(tipX - bodyX)
             glass = CGRect(x: bodyX, y: tipY, width: bodyW, height: bodyH + arrow)
             bodyFrame = CGRect(x: bodyX, y: tipY + arrow, width: bodyW, height: bodyH)
         case .left:
-            model.arrowEdge = .leading
+            if model.arrowEdge != .leading { model.arrowEdge = .leading }
             let tipX = tile.maxX - inset, tipY = tile.midY
             let bodyTop = min(max(tipY + bodyH / 2, bounds.minY + bodyH), bounds.maxY)
             setArrowPosition(bodyTop - tipY)
             glass = CGRect(x: tipX, y: bodyTop - bodyH, width: bodyW + arrow, height: bodyH)
             bodyFrame = CGRect(x: tipX + arrow, y: bodyTop - bodyH, width: bodyW, height: bodyH)
         case .right:
-            model.arrowEdge = .trailing
+            if model.arrowEdge != .trailing { model.arrowEdge = .trailing }
             let tipX = tile.minX + inset, tipY = tile.midY
             let bodyTop = min(max(tipY + bodyH / 2, bounds.minY + bodyH), bounds.maxY)
             setArrowPosition(bodyTop - tipY)
@@ -934,7 +1144,7 @@ final class FolderPanelController: NSObject {
         let frame = CGRect(x: glass.minX - FolderMetrics.marginH, y: glass.minY - FolderMetrics.marginBottom,
                            width: content.width, height: content.height)
         if frame != panel.frame { panel.setFrame(frame, display: true) }
-        guard isOpen else { return }
+        guard isOpen, !passive else { return }
         EventInterceptor.shared.setPanelFrame(CGRect(x: glass.minX, y: primaryHeight - glass.maxY,
                                                      width: glass.width, height: glass.height))
     }
@@ -976,11 +1186,9 @@ final class FolderPanelController: NSObject {
         }
     }
 
-    private func stopWatching(keepFollowingTile: Bool = false) {
-        if !keepFollowingTile {
-            displayLink?.invalidate()
-            displayLink = nil
-        }
+    private func stopWatching() {
+        displayLink?.invalidate()
+        displayLink = nil
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
         scrollMonitor = nil
         swiping = false
@@ -998,7 +1206,11 @@ final class FolderPanelController: NSObject {
             app.isRunning = running.contains(app.url.standardizedFileURL.path)
             return app
         }
-        if updated != model.apps { model.apps = updated }
+        if updated != model.apps {
+            if let candidate = hoverCandidate, let index = updated.firstIndex(where: { $0.id == candidate.path }),
+               updated[index].isRunning != model.apps[index].isRunning { clearIconHover() }
+            model.apps = updated
+        }
     }
 
     // MARK: Data
@@ -1031,10 +1243,12 @@ extension FolderPanelController: NSDraggingSource {
     }
 
     func draggingSession(_ session: NSDraggingSession, movedTo screenPoint: NSPoint) {
-        outsideDragMoved(to: screenPoint)
+        outsidePoint = screenPoint
+        if systemDragging { sampleDrag(at: screenPoint) }
     }
 
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-        finishOutsideDrag(at: screenPoint, operation: operation)
+        guard systemDragging else { return }
+        finishSystemDrag(at: screenPoint, operation: operation)
     }
 }

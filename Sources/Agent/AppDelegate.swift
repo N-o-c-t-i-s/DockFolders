@@ -84,8 +84,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if url.host == "test-merge", let from = items.first(where: { $0.name == "from" })?.value,
                let to = items.first(where: { $0.name == "to" })?.value {
-                FolderActions.mergeFolder(from, into: to)
-                FolderPanelController.shared.showDropLanded()
+                if FolderActions.mergeFolder(from, into: to) {
+                    FolderPanelController.shared.showDropLanded()
+                }
                 continue
             }
             if url.host == "test-combine" {
@@ -154,6 +155,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         interceptor.onFolderClick = { id, item in FolderPanelController.shared.toggle(folderID: id, item: item) }
         interceptor.onFolderMenu = { id, item in DockMenus.show(DockMenus.folderEntries(folderID: id), at: item) }
         interceptor.onOutsideClick = { FolderPanelController.shared.close() }
+        interceptor.onDragCancel = {
+            DockDragCollector.shared.cancel()
+            FolderPanelController.shared.cancelDrag()
+        }
         interceptor.onAppDragBegan = { DockDragCollector.shared.began($0) }
         interceptor.onAppDragMoved = { DockDragCollector.shared.moved(to: $0) }
         interceptor.onAppDragEnded = { DockDragCollector.shared.ended(at: $0) }
