@@ -260,28 +260,22 @@ enum DockLive {
             }
             completion(ok)
         }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false
-        config.addsToRecentItems = false
-        config.arguments = ["--indicator"]
-        NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in
-            DispatchQueue.main.async {
-                guard let app, error == nil else {
-                    log.error("couldn't launch stub \(url.path, privacy: .public): \(String(describing: error), privacy: .public)")
-                    finish(false); return
+        IndicatorLauncher.ensureRunning(at: url, bundleID: folder.bundleIdentifier) { app, error in
+            guard let app, error == nil else {
+                log.error("couldn't launch stub \(url.path, privacy: .public): \(String(describing: error), privacy: .public)")
+                finish(false); return
+            }
+            waitForRunningTile(url: url, app: app, deadline: Date().addingTimeInterval(5)) { tile in
+                guard let tile else { log.error("stub tile never showed as running: \(url.path, privacy: .public)"); finish(false); return }
+                var ok = work(tile)
+                if !ok {
+                    // The Dock may still have been settling; one more try.
+                    usleep(300_000)
+                    if let tile = DockAX.shared.item(for: url) { ok = work(tile) }
                 }
-                waitForRunningTile(url: url, app: app, deadline: Date().addingTimeInterval(5)) { tile in
-                    guard let tile else { log.error("stub tile never showed as running: \(url.path, privacy: .public)"); finish(false); return }
-                    var ok = work(tile)
-                    if !ok {
-                        // The Dock may still have been settling; one more try.
-                        usleep(300_000)
-                        if let tile = DockAX.shared.item(for: url) { ok = work(tile) }
-                    }
-                    log.info("\(quitAfter ? "unpin" : "pin", privacy: .public) \(url.lastPathComponent, privacy: .public): \(ok ? "ok" : "failed", privacy: .public)")
-                    // Let the Dock finish with its menu before the stub quits.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { finish(ok) }
-                }
+                log.info("\(quitAfter ? "unpin" : "pin", privacy: .public) \(url.lastPathComponent, privacy: .public): \(ok ? "ok" : "failed", privacy: .public)")
+                // Let the Dock finish with its menu before the stub quits.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { finish(ok) }
             }
         }
     }
@@ -328,24 +322,18 @@ enum DockLive {
             StubManager.syncIndicator(folder, running: StubManager.hasRunningApp(folder))
             completion(placed)
         }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false
-        config.addsToRecentItems = false
-        config.arguments = ["--indicator"]
-        NSWorkspace.shared.openApplication(at: url, configuration: config) { app, error in
-            DispatchQueue.main.async {
-                guard let app, error == nil else { finish(false); return }
-                waitForRunningTile(url: url, app: app, deadline: Date().addingTimeInterval(5), settle: 0.05) { tile in
-                    guard tile != nil else { finish(false); return }
-                    moveTileToPointer(url) { moved in
-                        if moved {
-                            // Moving an open app's tile keeps it in the Dock. Whether it did is
-                            // checked afterwards without opening its menu (see verifyKept).
-                            finish(true)
-                        } else {
-                            // Not slid (the pointer had left the Dock): keep it where it is.
-                            ensureKept(url, deadline: Date()) { finish(false) }
-                        }
+        IndicatorLauncher.ensureRunning(at: url, bundleID: folder.bundleIdentifier) { app, error in
+            guard let app, error == nil else { finish(false); return }
+            waitForRunningTile(url: url, app: app, deadline: Date().addingTimeInterval(5), settle: 0.05) { tile in
+                guard tile != nil else { finish(false); return }
+                moveTileToPointer(url) { moved in
+                    if moved {
+                        // Moving an open app's tile keeps it in the Dock. Whether it did is
+                        // checked afterwards without opening its menu (see verifyKept).
+                        finish(true)
+                    } else {
+                        // Not slid (the pointer had left the Dock): keep it where it is.
+                        ensureKept(url, deadline: Date()) { finish(false) }
                     }
                 }
             }

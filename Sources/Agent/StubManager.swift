@@ -196,11 +196,7 @@ enum StubManager {
         // Only for folders that are in the Dock: otherwise the stub would show up as a loose app.
         if running, instances.isEmpty, FileManager.default.fileExists(atPath: folder.stubURL.path),
            DockPrefs.containsTile(for: folder.stubURL) {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = false
-            config.addsToRecentItems = false
-            config.arguments = ["--indicator"]
-            NSWorkspace.shared.openApplication(at: folder.stubURL, configuration: config) { _, _ in }
+            IndicatorLauncher.ensureRunning(at: folder.stubURL, bundleID: folder.bundleIdentifier)
         } else if !running || !DockPrefs.containsTile(for: folder.stubURL) {
             instances.forEach { $0.terminate() }
         }
