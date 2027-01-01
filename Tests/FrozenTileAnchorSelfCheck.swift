@@ -152,6 +152,20 @@ private enum PopupTileFollowerSelfCheck {
         follower.reset(to: small)
         follower.reset()
         expect(follower.frame == nil, "Closing must discard the anchor")
+        for edge in [CoreDock.Orientation.bottom, .left, .right] {
+            let wave = small.offsetBy(dx: edge == .left ? 16 : -16, dy: -14)
+            follower.reset(to: small)
+            let follow = PopupTileFollower.holdDrop(merging: true, onDock: true, selecting: false)
+            for _ in 0..<24 {
+                follower.update(live: wave, elapsed: tick, hold: follow, orientation: edge)
+            }
+            expect(follower.frame == wave, "Merge preview must follow the magnified destination")
+            for (merging, onDock, selecting) in [(true, false, false), (true, true, true), (false, true, false)] {
+                let hold = PopupTileFollower.holdDrop(merging: merging, onDock: onDock, selecting: selecting)
+                follower.update(live: small, elapsed: tick, hold: hold, orientation: edge)
+                expect(follower.frame == wave, "Keep the drop stable in the crossing, grid and transfer")
+            }
+        }
         // Moving from a magnified source into a resting neighbour must not
         // lower the destination panel, either during preview or on release.
         let sourcePanel = CGRect(x: 420, y: 905, width: 60, height: 72)

@@ -4,8 +4,7 @@ import AppKit
 /// event tap):
 ///  • Hold it over a folder for a moment and the folder springs open (outlined); let go on the
 ///    folder or in it, and the app goes in.
-///  • Hold it over another app and a "Create Folder" tag appears above that app, like the Dock's
-///    own name tags; let go and the two become a folder, in their place.
+///  • Hold it over another app to preview both icons in the same popup.
 ///
 /// Targets are where tiles are right now (the Dock slides them aside as you drag, opening a gap
 /// under the pointer; a gap is never a target). A quick pass over a tile doesn't count either, so
@@ -27,7 +26,9 @@ final class DockDragCollector {
         }
     }
 
-    private var dragged: DockItem?
+    private var dragged: URL?
+    private(set) var fromFinder = false
+    private var acquired: Tile?
     private var draggedFolderID: String?
     private var lastPoint: CGPoint?
     private var currentTiles: [Tile] = []
@@ -48,11 +49,17 @@ final class DockDragCollector {
     private static let crossingGrace: TimeInterval = 0.16
 
     func began(_ item: DockItem) {
+        guard let url = item.url else { return }
+        begin(url, finder: false)
+    }
+
+    func begin(_ url: URL, finder: Bool) {
         cancel()
-        DockPrefs.noteDockEdited()
-        dragged = item
+        fromFinder = finder
+        if !finder { DockPrefs.noteDockEdited() }
+        dragged = url
         EventInterceptor.shared.watchDragEscape(true)
-        let path = item.url?.standardizedFileURL.resolvingSymlinksInPath().path
+        let path = url.standardizedFileURL.resolvingSymlinksInPath().path
         draggedFolderID = FolderStore.shared.folders.first {
             FolderActions.dockURL(for: $0).standardizedFileURL.resolvingSymlinksInPath().path == path
         }?.id
@@ -63,7 +70,7 @@ final class DockDragCollector {
         }
         sampling = timer
         RunLoop.main.add(timer, forMode: .common)
-        startSpringGuard()
+        if !finder { startSpringGuard() }
     }
 
     func moved(to point: CGPoint) {
@@ -86,6 +93,13 @@ final class DockDragCollector {
         }
         releaseSeen = nil
         let panel = FolderPanelController.shared
+        // Finder can enter a folder that was already open, bypassing the tile.
+        if fromFinder, openFolderID == nil, armedApp == nil, panel.dropBodyContains(cocoa(point)),
+           let id = panel.folderID, let tile = currentTiles.first(where: { $0.target == .folder(id) }),
+           let proposal = addition(to: id), proposal.rejectionLabel == nil,
+           panel.showDropTarget(folderID: id, item: tile.liveItem, urls: proposal.apps) {
+            openFolderID = id
+        }
         if let open = openFolderID {
             if panel.folderID != open || !panel.heldForDrop {
                 openFolderID = nil
@@ -98,10 +112,22 @@ final class DockDragCollector {
             }
         }
         let tile = hit(at: point)
+        if let armedApp, panel.folderID == FolderPanelController.mergeID {
+            if panel.dropBodyContains(cocoa(point)) || tile?.target == .app(armedApp) {
+                awaySince = nil
+                return
+            }
+            if tile == nil {
+                guard let awaySince else { self.awaySince = now; return }
+                if now - awaySince < Self.crossingGrace { return }
+            }
+            awaySince = nil
+        }
         if let open = openFolderID {
             if tile?.target == .folder(open) {
                 awaySince = nil
                 resetHover()
+                acquired = tile
                 panel.setDropTargeted(true)
                 return
             }
@@ -115,10 +141,12 @@ final class DockDragCollector {
         if tile?.target != hover {
             resetHover()
             hover = tile?.target
+            acquired = tile
             hoverSince = now
         }
         guard let tile else { return }
-        if armedApp != nil || rejectedFolderID != nil {
+        if armedApp != nil { return }
+        if rejectedFolderID != nil {
             DockTag.shared.move(toTile: tile.frame)
             return
         }
@@ -139,9 +167,10 @@ final class DockDragCollector {
             openFolderID = id
             awaySince = nil
         case .app(let url):
-            guard now - hoverSince >= Self.createFolderHoldDelay else { return }
+            guard now - hoverSince >= Self.createFolderHoldDelay, let dragged else { return }
+            dismissDrop()
             armedApp = url
-            DockTag.shared.show("Create Folder", forTile: tile.frame)
+            panel.showMergeTarget(item: tile.liveItem, incoming: dragged)
         }
     }
 
@@ -151,12 +180,14 @@ final class DockDragCollector {
             guard let source = FolderStore.shared.folder(id: sourceID) else { return nil }
             return FolderCapacity.Addition(source.appURLs, existing: folder.apps)
         }
-        guard let url = dragged?.url else { return nil }
-        return FolderCapacity.Addition([url], existing: folder.apps)
+        guard let url = dragged else { return nil }
+        return FolderCapacity.Addition([FolderStore.shared.appForTile(url)], existing: folder.apps)
     }
 
     private func resetHover() {
-        if armedApp != nil || rejectedFolderID != nil { DockTag.shared.hide() }
+        if armedApp != nil { FolderPanelController.shared.close(ifShowing: FolderPanelController.mergeID) }
+        if rejectedFolderID != nil { DockTag.shared.hide() }
+        acquired = nil
         armedApp = nil
         rejectedFolderID = nil
         hover = nil
@@ -181,6 +212,7 @@ final class DockDragCollector {
         springGuard = nil
         resetHover()
         dragged = nil
+        fromFinder = false
         draggedFolderID = nil
         lastPoint = nil
         releaseSeen = nil
@@ -194,26 +226,37 @@ final class DockDragCollector {
         finish()
     }
 
+    // Finder delivers popup drops to AppKit. Only observe releases on the
+    // Dock here, so an application cannot be added by both paths.
+    func finderReleased(at point: CGPoint) {
+        guard fromFinder, !FolderPanelController.shared.dropBodyContains(cocoa(point)) else { return }
+        ended(at: point)
+    }
+
     func ended(at point: CGPoint) {
-        guard let url = dragged?.url else { cancel(); return }
-        DockPrefs.noteDockEdited()
+        guard let url = dragged else { cancel(); return }
+        if !fromFinder { DockPrefs.noteDockEdited() }
         let panel = FolderPanelController.shared
         if let open = openFolderID, panel.folderID == open, panel.heldForDrop {
             let inPopup = panel.dropBodyContains(cocoa(point))
             guard inPopup || hit(at: point)?.target == .folder(open),
                   let proposal = addition(to: open), proposal.rejectionLabel == nil else { cancel(); return }
             let sourceFolder = draggedFolderID
+            let external = fromFinder
             finish()
             panel.heldForDrop = false
             panel.setDropTargeted(false)
             let accepted: Bool
             if let sourceFolder {
                 accepted = FolderActions.mergeFolder(sourceFolder, into: open)
+            } else if external && inPopup {
+                accepted = FolderActions.add([url], to: open, removeFromDock: true)
             } else {
                 accepted = FolderActions.dropFromDock(url, into: open, releasedOnDock: !inPopup)
             }
             if accepted { panel.showDropLanded() } else { panel.close(ifShowing: open) }
-        } else if let armed = armedApp, hit(at: point)?.target == .app(armed) {
+        } else if let armed = armedApp, panel.folderID == FolderPanelController.mergeID,
+                  panel.dropBodyContains(cocoa(point)) || hit(at: point)?.target == .app(armed) {
             cancel()
             FolderActions.combineInDock(dragged: url, onto: armed)
         } else {
@@ -247,7 +290,7 @@ final class DockDragCollector {
     // MARK: Where the tiles are
 
     private func rebuildIndex() {
-        currentTiles = tiles(excluding: dragged?.url)
+        currentTiles = tiles(excluding: dragged)
         lastIndexTime = ProcessInfo.processInfo.systemUptime
     }
 
@@ -264,6 +307,11 @@ final class DockDragCollector {
             if DockDropGeometry.accepts(point, frame: frame, vertical: vertical, tracking: tracking) {
                 return currentTiles[index]
             }
+        }
+        // Native insertion can slide a tile away from a stationary pointer.
+        // Retain only a center that was actually entered, never a fresh gap.
+        if let acquired, DockDropGeometry.accepts(point, frame: acquired.frame, vertical: vertical, tracking: true) {
+            return acquired
         }
         // AX elements sometimes become invalid when Dock rebuilds its list.
         if invalid, retry, ProcessInfo.processInfo.systemUptime - lastIndexTime > 0.18 {

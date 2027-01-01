@@ -32,6 +32,12 @@ struct PopupTileFollower {
         }
     }
 
+    /// A merge follows the wave over the bar, then holds as the pointer
+    /// crosses into its popup. Existing folder transfers keep their anchor.
+    static func holdDrop(merging: Bool, onDock: Bool, selecting: Bool) -> Bool {
+        !merging || !onDock || selecting
+    }
+
     /// Keep the highest displayed edge for this presentation, including the exit grace.
     /// The tile can still move along the strip as the magnification wave passes.
     mutating func update(live: CGRect, elapsed: TimeInterval, hold: Bool,

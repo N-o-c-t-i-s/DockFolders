@@ -17,10 +17,32 @@ enum StubManager {
         return style?.lowercased() == "dark"
     }
 
+    private static let preparation = DispatchQueue(label: "DockFolders.Artwork", qos: .userInitiated)
+
     /// Creates (or rebuilds) the stub app for a folder at `folder.stubURL`.
     static func install(_ folder: Folder) throws {
+        stopIndicator(folder)
+        try buildStub(folder)
+        refreshTile(folder)
+        registerWithSystem(folder.stubURL)
+    }
+
+    // New live pins launch in indicator mode, which also registers the plug-in.
+    // Keep image encoding, signing and registration off the drag run loop.
+    static func prepare(_ folder: Folder, shortcut: Bool = false, then completion: @escaping (Error?) -> Void) {
+        preparation.async {
+            do {
+                try buildStub(folder)
+                try writeTile(folder, shortcut: shortcut)
+                DispatchQueue.main.async { completion(nil) }
+            } catch {
+                DispatchQueue.main.async { completion(error) }
+            }
+        }
+    }
+
+    private static func buildStub(_ folder: Folder) throws {
         let fm = FileManager.default
-        stopIndicator(folder)   // a running copy would keep the old code; it restarts on the next app event
         try fm.createDirectory(at: DFShared.stubsDirectory, withIntermediateDirectories: true)
         try fm.createDirectory(at: DFShared.tilesDirectory, withIntermediateDirectories: true)
 
@@ -79,8 +101,6 @@ enum StubManager {
             try fm.moveItem(at: staging, to: destination)
         }
         LSRegisterURL(destination as CFURL, true)
-        refreshTile(folder)
-        registerWithSystem(destination)
     }
 
     /// Launches the stub once, invisibly. Until an app has been launched, macOS doesn't trust it
@@ -111,7 +131,7 @@ enum StubManager {
         pendingTiles.removeValue(forKey: folder.id)?.cancel()
         // Dock removal finishes asynchronously. A new folder can already own
         // the released slot or stub name by the time this callback runs.
-        let others = FolderStore.shared.folders.filter { $0.id != folder.id }
+        let others = (FolderStore.shared.folders + FolderStore.shared.shortcuts).filter { $0.id != folder.id }
         if !others.contains(where: { $0.tileKey == folder.tileKey }) {
             stopIndicator(folder)
             try? FileManager.default.removeItem(at: DFShared.tileImageURL(for: folder.tileKey))
@@ -136,20 +156,38 @@ enum StubManager {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.20, execute: work)
     }
 
-    /// Re-renders the folder's tile image and tells its Dock plug-in to redraw.
     static func refreshTile(_ folder: Folder) {
         pendingTiles.removeValue(forKey: folder.id)?.cancel()
-        try? FileManager.default.createDirectory(at: DFShared.tilesDirectory, withIntermediateDirectories: true)
-        if let png = TileRenderer.pngData(
-            apps: folder.availableAppURLs,
-            pixelSize: 1024,
-            dark: isDarkMode,
-            displayMode: FolderPrefs.dockIconDisplayMode,
-            preferredColumns: FolderPrefs.folderGridColumns,
-            preferredRows: FolderPrefs.folderGridRows
-        ) {
-            try? png.write(to: DFShared.tileImageURL(for: folder.tileKey), options: .atomic)
+        try? writeTile(folder, shortcut: false)
+        notify(folder)
+    }
+
+    static func showShortcut(_ folder: Folder) {
+        pendingTiles.removeValue(forKey: folder.id)?.cancel()
+        preparation.async {
+            guard (try? writeTile(folder, shortcut: true)) != nil else { return }
+            DispatchQueue.main.async { notify(folder) }
         }
+    }
+
+    private static func writeTile(_ folder: Folder, shortcut: Bool) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: DFShared.tilesDirectory, withIntermediateDirectories: true)
+        let png: Data?
+        if shortcut, let url = folder.appURLs.first {
+            let icon = AppIconResolver.icon(for: url)
+            var rect = CGRect(x: 0, y: 0, width: 512, height: 512)
+            guard let cg = icon.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return }
+            png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
+        } else {
+            png = TileRenderer.pngData(apps: folder.availableAppURLs, pixelSize: 1024, dark: isDarkMode,
+                                      displayMode: FolderPrefs.dockIconDisplayMode,
+                                      preferredColumns: FolderPrefs.folderGridColumns, preferredRows: FolderPrefs.folderGridRows)
+        }
+        try png?.write(to: DFShared.tileImageURL(for: folder.tileKey), options: .atomic)
+    }
+
+    private static func notify(_ folder: Folder) {
         DistributedNotificationCenter.default().postNotificationName(
             DFShared.tileChangedNotification, object: folder.tileKey, userInfo: nil, deliverImmediately: true)
     }

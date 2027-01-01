@@ -15,6 +15,15 @@ import AppKit
         check(["file:///tmp/dir/", "file:///tmp/main.swift"], ["/tmp/dir", "/tmp/main.swift"])
         check(["https://example.org"], nil)
         check(["file:///tmp/test", "file:///tmp/X.APP/"], nil)
+        let item = NSPasteboardItem()
+        let app = URL(fileURLWithPath: "/System/Applications/Calculator.app")
+        item.setString(app.absoluteString, forType: .fileURL)
+        precondition(FileDrop.application(from: [item])?.path == app.path)
+        precondition(FileDrop.urls(from: [item]) == nil)
+        let file = NSPasteboardItem()
+        file.setString("file:///tmp/document.txt", forType: .fileURL)
+        precondition(FileDrop.application(from: [item, file]) == nil)
+        precondition(FileDrop.application(from: [file]) == nil)
         print("File drop checks passed")
     }
 }

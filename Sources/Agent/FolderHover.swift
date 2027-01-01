@@ -15,10 +15,12 @@ final class FolderHover {
     // Independent of the plain pointer hover preference. Keep sampling while
     // stationary and across the gap between the Dock and the popup.
     private var dragTimer: Timer?
+    private var beganAppDrag = false
     private var dragCandidate: (id: String, since: TimeInterval)?
 
     func watchFileDrag() {
         guard dragTimer == nil else { return }
+        beganAppDrag = false
         let poll = Timer(timeInterval: FolderPopupMotion.hoverPollInterval, repeats: true) { [weak self] _ in
             self?.checkFileDrag()
         }
@@ -36,6 +38,17 @@ final class FolderHover {
         }
         let mouse = NSEvent.mouseLocation
         let panel = FolderPanelController.shared
+        let collector = DockDragCollector.shared
+        if !beganAppDrag, nearDock(mouse), panel.canReceiveFiles,
+           let app = FileDrop.application(from: NSPasteboard(name: .drag).pasteboardItems ?? []) {
+            beganAppDrag = true
+            collector.begin(app, finder: true)
+        }
+        if beganAppDrag {
+            guard collector.fromFinder else { return }
+            collector.moved(to: CGPoint(x: mouse.x, y: primaryHeight - mouse.y))
+            return
+        }
         guard nearDock(mouse), panel.canReceiveFiles, !panel.popupContains(mouse),
               NSPasteboard(name: .drag).availableType(from: [.fileURL]) != nil,
               let (item, id) = folderUnderPointer(mouse), panel.folderID != id else {

@@ -33,7 +33,10 @@ enum DockLive {
         // A menu from an earlier try (or one still closing) would be in the way, or be mistaken for
         // this tile's: close it and wait until it has gone.
         DockAX.shared.dismissMenus()
-        for _ in 0..<60 where !DockAX.shared.helperMenus().isEmpty { usleep(5_000) }
+        for _ in 0..<60 {
+            if DockAX.shared.helperMenus().isEmpty { break }
+            usleep(5_000)
+        }
         let earlier = DockAX.shared.helperMenus()
         // The Dock rebuilds its tiles when one moves (e.g. an open app stops being kept), so look
         // the tile up again right now rather than trusting an older reference.
@@ -41,7 +44,8 @@ enum DockLive {
         let shown = AXUIElementPerformAction(tile.element, kAXShowMenuAction as CFString)
         guard shown == .success else { log.error("AXShowMenu failed: \(shown.rawValue) on \(tile.title, privacy: .public)"); return nil }
         var menu: AXUIElement?
-        for _ in 0..<160 {   // up to 0.8 s: right after a drop the Dock can be slow to show it
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.24
+        while ProcessInfo.processInfo.systemUptime < deadline {
             menu = children(tile.element).first { role($0) == kAXMenuRole } ?? shownMenu(on: tile.url)
                 // macOS sometimes draws Dock menus in the Dock's helper process instead: a new one there is this one.
                 ?? DockAX.shared.helperMenus().first { new in !earlier.contains { CFEqual($0, new) } }
@@ -374,7 +378,7 @@ enum DockSettle {
         set { defaults.set(newValue, forKey: "pendingDockRestart") }
     }
 
-    static var hasPending: Bool { FolderActions.hasPendingRenames || !appsToAdd.isEmpty || restartWanted }
+    static var hasPending: Bool { !FolderStore.shared.shortcuts.isEmpty || FolderActions.hasPendingRenames || !appsToAdd.isEmpty || restartWanted }
 
     static func restartLater() {
         restartWanted = true
@@ -426,7 +430,9 @@ enum DockSettle {
         appsToAdd = [:]
         restartWanted = false
         let store = FolderStore.shared
+        let shortcuts = store.shortcuts
         DockPrefs.modify(then: {
+            for link in shortcuts where !DockPrefs.savedContains(link.stubURL) { LivePlacement.forget(link) }
             FolderActions.finishRenames(renames)
             EventInterceptor.shared.update(folders: store.folders)
             changed()
@@ -434,6 +440,14 @@ enum DockSettle {
             completion?()
         }) { tiles in
             change?(&tiles)
+            for link in shortcuts {
+                guard let index = DockPrefs.index(of: link.stubURL, in: tiles) else { continue }
+                if let url = link.availableAppURLs.first, DockPrefs.index(of: url, in: tiles) == nil {
+                    tiles[index] = DockPrefs.appTile(for: url)
+                } else {
+                    tiles.remove(at: index)
+                }
+            }
             for (id, old) in renames {
                 guard let folder = store.folder(id: id), let index = DockPrefs.index(of: old, in: tiles) else { continue }
                 tiles[index] = DockPrefs.folderTile(folder)

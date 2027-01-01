@@ -7,6 +7,17 @@ private final class FileDropHost: NSHostingView<FolderPanelView> {
     var fileTarget: ((CGPoint) -> URL?)?
     var didOpenFiles: (() -> Void)?
 
+    private func incomingApp(_ sender: NSDraggingInfo) -> (URL, CGPoint)? {
+        let panel = FolderPanelController.shared
+        guard let window = sender.draggingDestinationWindow,
+              sender.draggingSourceOperationMask.contains(.copy),
+              panel.canReceiveFiles || DockDragCollector.shared.fromFinder else { return nil }
+        let point = window.convertPoint(toScreen: sender.draggingLocation)
+        guard panel.dropBodyContains(point),
+              let app = FileDrop.application(from: sender.draggingPasteboard.pasteboardItems ?? []) else { return nil }
+        return (app, point)
+    }
+
     private func target(_ sender: NSDraggingInfo) -> URL? {
         guard let window = sender.draggingDestinationWindow, sender.draggingSourceOperationMask.contains(.copy),
               sender.draggingPasteboard.availableType(from: [.fileURL]) != nil else { return nil }
@@ -18,14 +29,25 @@ private final class FileDropHost: NSHostingView<FolderPanelView> {
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        target(sender) == nil ? [] : .copy
+        target(sender) != nil || incomingApp(sender) != nil ? .copy : []
     }
 
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        target(sender) != nil
+        draggingUpdated(sender) == .copy
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if let (app, point) = incomingApp(sender) {
+            let collector = DockDragCollector.shared
+            let panel = FolderPanelController.shared
+            if panel.heldForDrop && collector.fromFinder {
+                collector.ended(at: CGPoint(x: point.x, y: (NSScreen.screens.first?.frame.height ?? 0) - point.y))
+                return true
+            }
+            guard let id = panel.folderID else { return false }
+            if collector.fromFinder { collector.cancel() }
+            return FolderActions.add([app], to: id, removeFromDock: true)
+        }
         guard let app = target(sender),
               let files = FileDrop.urls(from: sender.draggingPasteboard) else { return false }
         NSWorkspace.shared.open(files, withApplicationAt: app, configuration: .init()) { _, error in
@@ -175,6 +197,19 @@ final class FolderPanelController: NSObject {
         show(folderID: folderID, item: item)
     }
 
+    static let mergeID = "merge-preview"
+
+    // A proposed folder uses the same panel and incoming slot as a transfer.
+    // It has no stored record or Dock stub until the user drops.
+    func showMergeTarget(item: DockItem, incoming: URL) {
+        guard let tile = item.url else { return }
+        let target = FolderStore.shared.appForTile(tile)
+        let incoming = FolderStore.shared.appForTile(incoming)
+        let preview = Folder(id: Self.mergeID, name: FolderNaming.name(for: [target, incoming]),
+                             apps: [target.path], stubName: "")
+        show(folderID: preview.id, item: item, incoming: [incoming], preview: preview)
+    }
+
     func showDropTarget(folderID: String, item: DockItem, urls: [URL], alignedTo source: CGRect? = nil) -> Bool {
         guard let folder = FolderStore.shared.folder(id: folderID) else { return false }
         let addition = FolderCapacity.Addition(urls, existing: folder.apps)
@@ -203,8 +238,8 @@ final class FolderPanelController: NSObject {
     }
 
     func show(folderID: String, item: DockItem?, viaHover: Bool = false, fileDrag: Bool = false, incoming: [URL] = [],
-              alignedTo source: CGRect? = nil) {
-        guard let folder = FolderStore.shared.folder(id: folderID),
+              alignedTo source: CGRect? = nil, preview: Folder? = nil) {
+        guard let folder = preview ?? FolderStore.shared.folder(id: folderID),
               let item = item ?? DockAX.shared.item(for: FolderActions.dockURL(for: folder)) else { return }
         // A short hop between neighbouring folders is one continuous movement.
         // Keep the visible panel and its velocity instead of replaying the entrance.
@@ -453,12 +488,17 @@ final class FolderPanelController: NSObject {
             close(animated: false)
             return false
         }
-        guard frameCount % 30 == 0,
-              let folder = folderID.flatMap(FolderStore.shared.folder(id:)) else {
-            return false
+        // A merge has no saved folder yet. Reacquire the destination app
+        // if Dock insertion rebuilt its accessibility element mid-drag.
+        if folderID == Self.mergeID {
+            guard frameCount % 5 == 0, let url = tileItem?.url,
+                  let refreshed = DockAX.shared.item(for: url) else { return false }
+            tileItem = refreshed
+        } else {
+            guard frameCount % 30 == 0,
+                  let folder = folderID.flatMap(FolderStore.shared.folder(id:)) else { return false }
+            tileItem = DockAX.shared.item(for: FolderActions.dockURL(for: folder))
         }
-
-        tileItem = DockAX.shared.item(for: FolderActions.dockURL(for: folder))
         guard let tileItem else { return false }
         liveTileFrame = tileItem.frame
         guard liveTileFrame.width > 0, liveTileFrame.height > 0 else { return false }
@@ -474,8 +514,12 @@ final class FolderPanelController: NSObject {
         let now = link.targetTimestamp
         let elapsed = lastFrameTime.map { now - $0 } ?? (now - link.timestamp)
         lastFrameTime = now
-        let selecting = bodyFrame.contains(mouse) && !isOverDock(mouse)
-        let hold = GlassMenuController.shared.isOpen || model.dragging != nil || heldForDrop
+        let overDock = isOverDock(mouse)
+        let selecting = bodyFrame.contains(mouse) && !overDock
+        let holdDrop = heldForDrop && PopupTileFollower.holdDrop(
+            merging: folderID == Self.mergeID, onDock: overDock || cocoa(liveTileFrame).contains(mouse),
+            selecting: selecting)
+        let hold = GlassMenuController.shared.isOpen || model.dragging != nil || holdDrop
             || swiping || (selecting && NSEvent.pressedMouseButtons != 0)
         follower.update(live: liveTileFrame, elapsed: elapsed, hold: hold,
                         orientation: openedOrientation, selecting: selecting,
@@ -961,7 +1005,7 @@ final class FolderPanelController: NSObject {
             detachDrag()
             model.dragging = nil
             sprite.remove {}
-            FolderActions.moveAppToDock(drag.app.url, from: drag.source)
+            FolderActions.moveAppToDock(drag.app.url, from: drag.source, at: NSEvent.mouseLocation)
         case .returnToSource: cancelDrag()
         }
     }
@@ -1000,8 +1044,7 @@ final class FolderPanelController: NSObject {
         } else if !operation.isEmpty, route == .dock, isOverDock(point) {
             detachDrag()
             model.dragging = nil
-            DockPrefs.noteLivePin(drag.app.url, tile: DockPrefs.appTile(for: drag.app.url))
-            FolderActions.moveAppToDock(drag.app.url, from: drag.source)
+            FolderActions.moveAppToDock(drag.app.url, from: drag.source, at: point, native: true)
         } else {
             cancelDrag()
         }

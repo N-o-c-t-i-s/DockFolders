@@ -62,7 +62,14 @@ enum FolderCapacity {
 final class FolderStore {
     static let shared = FolderStore()
 
-    private struct FileFormat: Codable { var folders: [Folder] }
+    private struct FileFormat: Codable {
+        var folders: [Folder]
+        var shortcuts: [Folder]?
+    }
+
+    // A closed app has no live tile to pin. Keep its old slot reserved while
+    // the stub acts as a direct launcher until the app runs or the Mac locks.
+    private(set) var shortcuts: [Folder] = []
 
     private(set) var folders: [Folder] = []
 
@@ -78,13 +85,14 @@ final class FolderStore {
         guard let data = try? Data(contentsOf: DFShared.storeURL),
               let file = try? JSONDecoder().decode(FileFormat.self, from: data) else { return }
         folders = file.folders
+        shortcuts = file.shortcuts ?? []
     }
 
     private func persist(_ snapshot: [Folder]) throws {
         try FileManager.default.createDirectory(at: DFShared.supportDirectory, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(FileFormat(folders: snapshot))
+        let data = try encoder.encode(FileFormat(folders: snapshot, shortcuts: shortcuts.isEmpty ? nil : shortcuts))
         try data.write(to: DFShared.storeURL, options: .atomic)
     }
 
@@ -123,18 +131,23 @@ final class FolderStore {
     }
 
     @discardableResult
-    func create(name: String, apps: [URL]) -> Folder? {
+    func create(name: String, apps: [URL], shortcut: Bool = false) -> Folder? {
         let paths = Self.unique(apps.map(\.path))
         guard paths.count <= FolderCapacity.limit else { return nil }
         var id = ""
         repeat {
             id = (0..<16).map { _ in String("0123456789abcdef".randomElement()!) }.joined()
         } while folder(id: id) != nil
-        let used = Set(folders.compactMap(\.slot))
+        let used = Set((folders + shortcuts).compactMap(\.slot))
         let slot = (1...).first { !used.contains($0) }!
         let folder = Folder(id: id, name: name, apps: paths,
                             stubName: uniqueStubName(for: name, excluding: nil), slot: slot)
-        folders.append(folder)
+        if shortcut {
+            guard paths.count == 1 else { return nil }
+            shortcuts.append(folder)
+        } else {
+            folders.append(folder)
+        }
         save()
         onChange?(folder)
         NotificationCenter.default.post(name: Self.didChange, object: nil)
@@ -156,6 +169,33 @@ final class FolderStore {
         return folders[index]
     }
 
+    func convertToShortcut(_ folder: Folder, app: URL, tile: URL) -> Folder? {
+        guard let index = folders.firstIndex(where: { $0.id == folder.id }),
+              folder.apps.contains(app.path) else { return nil }
+        var link = folder
+        link.apps = [app.path]
+        link.stubName = tile.lastPathComponent
+        shortcuts.append(link)
+        let previous = folders.remove(at: index)
+        do { try persist(folders) } catch {
+            folders.insert(previous, at: index)
+            shortcuts.removeLast()
+            return nil
+        }
+        onChange?(nil)
+        NotificationCenter.default.post(name: Self.didChange, object: nil)
+        return link
+    }
+
+    func forgetShortcut(_ id: String) {
+        shortcuts.removeAll { $0.id == id }
+        save()
+    }
+
+    func appForTile(_ url: URL) -> URL {
+        shortcuts.first { $0.stubURL.path == url.path }?.appURLs.first ?? url
+    }
+
     func delete(_ id: String) {
         folders.removeAll { $0.id == id }
         save()
@@ -170,7 +210,7 @@ final class FolderStore {
         if base.isEmpty || base.hasPrefix(".") { base = "Folder" + base }
         var candidate = base + ".app"
         var n = 2
-        let taken = Set(folders.filter { $0.id != id }.map { $0.stubName.lowercased() })
+        let taken = Set((folders + shortcuts).filter { $0.id != id }.map { $0.stubName.lowercased() })
         while taken.contains(candidate.lowercased()) {
             candidate = "\(base) \(n).app"
             n += 1

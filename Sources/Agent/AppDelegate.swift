@@ -102,7 +102,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 FolderActions.createFolder(apps: paths.map { URL(fileURLWithPath: $0) })
                 continue
             }
-            guard let id = items.first(where: { $0.name == "id" })?.value, store.folder(id: id) != nil else { continue }
+            guard let id = items.first(where: { $0.name == "id" })?.value else { continue }
+            if let link = store.shortcuts.first(where: { $0.id == id }) {
+                if url.host == "open", let app = link.availableAppURLs.first {
+                    NSWorkspace.shared.openApplication(at: app, configuration: .init()) { _, _ in }
+                }
+                continue
+            }
+            guard store.folder(id: id) != nil else { continue }
             switch url.host {
             case "open":
                 if FolderPanelController.shared.folderID != id {
@@ -186,6 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 StubManager.refreshTile(folder)
             }
         }
+        for link in store.shortcuts { StubManager.showShortcut(link) }
         // The Dock keeps old plug-in code loaded until it restarts: do that at a quiet moment.
         if rebuilt { DockSettle.restartLater() }
         FolderActions.removeEmptyFoldersFromDock()
@@ -222,13 +230,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(forName: RunningApps.didChange, object: nil, queue: .main) { [weak self] _ in
             self?.refreshRunningDots()
         }
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { note in
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             if app?.bundleIdentifier == "com.apple.dock" {
                 DockAX.shared.reset()
-                // Plug-ins reload with the Dock; nudge them once it's up.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                    FolderStore.shared.folders.forEach(StubManager.refreshTile)
+                // A Dock reload does not invalidate the cached icons. Ask the
+                // plug-ins to read them without rebuilding every PNG on the main thread.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    DistributedNotificationCenter.default().postNotificationName(
+                        DFShared.tileChangedNotification, object: "*", userInfo: nil, deliverImmediately: true)
                     self?.refreshRunningDots()
                 }
             }
@@ -240,6 +250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Mid-rename the Dock still points at the old stub; wait for its restart.
         guard !DockPrefs.restartPending else { return }
         let running = FolderPanelController.runningAppPaths()
+        LivePlacement.promoteRunning(running)
         for folder in store.folders {
             StubManager.syncIndicator(folder, running: StubManager.hasRunningApp(folder, running: running))
         }

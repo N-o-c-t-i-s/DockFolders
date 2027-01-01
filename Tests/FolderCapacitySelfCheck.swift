@@ -79,6 +79,19 @@ private enum FolderCapacitySelfCheck {
         expect(store.move([files[1]], to: target.id) == nil, "A full folder accepted another app")
         expect(store.folder(id: source.id)?.apps == [files[1].path], "Rejecting a drop emptied its source")
 
+        let pair = store.create(name: "Split", apps: [urls[1],urls[2]])!
+        let link = store.convertToShortcut(pair, app: urls[1], tile: pair.stubURL)!
+        store.load()
+        expect(store.folder(id: pair.id) == nil, "Shortcut still appears as a folder")
+        expect(store.appForTile(link.stubURL) == urls[1], "Lost a direct launcher on reload")
+        let another = store.create(name: "Split", apps: [urls[3]])!
+        expect(another.slot != link.slot && another.stubName != link.stubName, "Reused a live shortcut slot")
+        store.forgetShortcut(link.id)
+        store.load()
+        expect(store.shortcuts.isEmpty && store.appForTile(link.stubURL) == link.stubURL, "Stale launcher after promotion")
+        store.delete(another.id)
+        published = [store.folders]
+
         // A directory in place of the store file guarantees an atomic write failure.
         let backup = DFShared.supportDirectory.appendingPathComponent("backup.json")
         try FileManager.default.moveItem(at: DFShared.storeURL, to: backup)

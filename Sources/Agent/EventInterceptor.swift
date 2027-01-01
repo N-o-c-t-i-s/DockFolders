@@ -145,6 +145,9 @@ final class EventInterceptor {
         let location = event.location
 
         // Start one main-thread watcher per gesture. Never intercept a Finder drag.
+        if type == .leftMouseUp, trackingExternalDrag {
+            main { DockDragCollector.shared.finderReleased(at: location) }
+        }
         if type == .leftMouseDown || type == .leftMouseUp { trackingExternalDrag = false }
         if type == .leftMouseDragged, !trackingExternalDrag, appDrag == nil, pending == nil,
            nearDockEdge(location) {

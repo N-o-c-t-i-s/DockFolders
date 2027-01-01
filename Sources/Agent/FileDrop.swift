@@ -1,8 +1,16 @@
 import AppKit
 
 enum FileDrop {
-    // Read URLs only on release. Leave application bundles to the folder's
-    // existing add-app workflow, and never accept part of a mixed selection.
+    // A single application can also be the source of a Dock folder drag.
+    static func application(from items: [NSPasteboardItem]) -> URL? {
+        guard items.count == 1, let value = items.first?.string(forType: .fileURL),
+              let url = URL(string: value), url.isFileURL, url.pathExtension.lowercased() == "app",
+              let bundle = Bundle(url: url), bundle.executableURL != nil,
+              bundle.object(forInfoDictionaryKey: "DFFolderID") == nil else { return nil }
+        return url.standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    // Ordinary files are opened only on release. Never split a mixed selection.
     static func urls(from board: NSPasteboard) -> [URL]? {
         guard let items = board.pasteboardItems else { return nil }
         return urls(from: items)

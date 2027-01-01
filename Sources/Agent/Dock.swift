@@ -412,6 +412,38 @@ enum DockPrefs {
         }
     }
 
+    // A native drag is visible before the Dock saves its list. Capture the
+    // next pinned tile, not a pixel coordinate that will move during reload.
+    static func dropAnchor(for app: URL, at point: CGPoint, native: Bool) -> URL? {
+        var pins = readApps()
+        reconcileLive(&pins)
+        let paths = Set(pins.compactMap(path))
+        let vertical = CoreDock.orientation != .bottom
+        let position = vertical ? (NSScreen.screens.first?.frame.height ?? 0) - point.y : point.x
+        let live = DockAX.shared.items.compactMap { tile -> (URL, CGFloat)? in
+            guard let url = tile.url, !tile.frame.isEmpty else { return nil }
+            return (url, vertical ? tile.frame.midY : tile.frame.midX)
+        }
+        return dropAnchor(for: app, position: position, native: native, live: live, pinned: paths)
+    }
+
+    static func dropAnchor(for app: URL, position: CGFloat, native: Bool,
+                           live: [(URL, CGFloat)], pinned: Set<String>) -> URL? {
+        let source = normalized(app)
+        let items = live.map { (url: $0.0, center: $0.1, path: normalized($0.0)) }
+        let neighbors = items.indices.filter { items[$0].path != source && pinned.contains(items[$0].path) }
+        // The dragged app may still be in the running section beyond the last
+        // pin. Use the release position until insertion is visible in AX.
+        if native, let inserted = items.firstIndex(where: { $0.path == source }),
+           let next = neighbors.first(where: { $0 > inserted }) { return items[next].url }
+        return neighbors.first(where: { items[$0].center > position }).map { items[$0].url }
+    }
+
+    /// Signed steps needed to place a tile immediately before its anchor.
+    static func steps(from source: Int, before target: Int) -> Int {
+        target - source - (source < target ? 1 : 0)
+    }
+
     /// Applies a change to the Dock's app list and restarts the Dock so it takes effect.
     static func modify(restartWhenHidden: Bool = false, then completion: (() -> Void)? = nil,
                        _ change: (inout [[String: Any]]) -> Void) {
@@ -444,7 +476,7 @@ enum DockPrefs {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { restartDockWhenHidden(deadline: deadline, then: completion) }
     }
 
-    private static var isDockHidden: Bool {
+    static var isDockHidden: Bool {
         guard let list = DockAX.shared.list else { return true }
         let frame = AX.frame(list)
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
