@@ -3,6 +3,40 @@ import QuartzCore
 
 import SwiftUI
 
+private final class FileDropHost: NSHostingView<FolderPanelView> {
+    var fileTarget: ((CGPoint) -> URL?)?
+    var didOpenFiles: (() -> Void)?
+
+    private func target(_ sender: NSDraggingInfo) -> URL? {
+        guard let window = sender.draggingDestinationWindow, sender.draggingSourceOperationMask.contains(.copy),
+              sender.draggingPasteboard.availableType(from: [.fileURL]) != nil else { return nil }
+        return fileTarget?(window.convertPoint(toScreen: sender.draggingLocation))
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        draggingUpdated(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        target(sender) == nil ? [] : .copy
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        target(sender) != nil
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let app = target(sender),
+              let files = FileDrop.urls(from: sender.draggingPasteboard) else { return false }
+        NSWorkspace.shared.open(files, withApplicationAt: app, configuration: .init()) { _, error in
+            if let error { DispatchQueue.main.async { NSApp.presentError(error) } }
+        }
+        didOpenFiles?()
+        return true
+    }
+
+}
+
 /// A borderless, non-activating panel: clicking it never steals focus from your current app.
 final class FolderPanel: NSPanel {
     init() {
@@ -48,9 +82,12 @@ final class FolderPanelController: NSObject {
     private var incomingPath: String?
     private lazy var panel: FolderPanel = {
         let panel = FolderPanel()
-        let host = NSHostingView(rootView: FolderPanelView(model: model))
+        let host = FileDropHost(rootView: FolderPanelView(model: model))
         host.sizingOptions = []
         panel.contentView = host
+        host.fileTarget = { [weak self] in self?.applicationForDrop(at: $0) }
+        host.didOpenFiles = { [weak self] in self?.close() }
+        host.registerForDraggedTypes([.fileURL])
         return panel
     }()
 
@@ -146,11 +183,26 @@ final class FolderPanelController: NSObject {
         return self.folderID == folderID && heldForDrop
     }
 
+    var canReceiveFiles: Bool {
+        !passive && !heldForDrop && localDrag == nil && model.dragging == nil && !GlassMenuController.shared.isOpen
+    }
+
+    private func applicationForDrop(at point: CGPoint) -> URL? {
+        guard canReceiveFiles, dropBodyContains(point), model.isPresented, !model.closing,
+              model.isSettled, !swiping else { return nil }
+        let m = model.metrics
+        let start = model.page * m.perPage
+        let count = min(m.perPage, model.apps.count - start)
+        guard let slot = m.iconSlot(at: bodyPoint(point), count: count) else { return nil }
+        let app = model.apps[start + slot]
+        return app.isPreview ? nil : app.url
+    }
+
     func dropBodyContains(_ point: CGPoint) -> Bool {
         isOpen && bodyFrame.contains(point) && !isOverDock(point)
     }
 
-    func show(folderID: String, item: DockItem?, viaHover: Bool = false, incoming: [URL] = [],
+    func show(folderID: String, item: DockItem?, viaHover: Bool = false, fileDrag: Bool = false, incoming: [URL] = [],
               alignedTo source: CGRect? = nil) {
         guard let folder = FolderStore.shared.folder(id: folderID),
               let item = item ?? DockAX.shared.item(for: FolderActions.dockURL(for: folder)) else { return }
@@ -164,7 +216,7 @@ final class FolderPanelController: NSObject {
         // AX enumeration and loading icons can outlast a fast pass over a tile.
         // Prepare first, then validate the latest pointer before replacing the panel.
         let dropping = !incoming.isEmpty
-        if !handoff && !dropping { DockAX.shared.dismissMenus() }
+        if !handoff && !dropping && !fileDrag { DockAX.shared.dismissMenus() }
         let pitch = dropping ? (dockPitch ?? FolderPrefs.dockIconSize + 2) :
             (handoff ? dockPitch : DockAX.shared.restingPitch())
         var apps = Self.apps(in: folder)
@@ -177,7 +229,7 @@ final class FolderPanelController: NSObject {
             openingFrame = AX.frame(item.element)
             guard openingFrame.width > 0, openingFrame.height > 0,
                   cocoa(openingFrame).insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation),
-                  NSEvent.pressedMouseButtons == 0 else { return }
+                  (fileDrag ? NSEvent.pressedMouseButtons & 1 != 0 : NSEvent.pressedMouseButtons == 0) else { return }
         }
         if handoff {
             clearIconHover()

@@ -12,6 +12,55 @@ final class FolderHover {
     /// The folder under the pointer, since when, and whether this visit has opened it already.
     private var hovered: (id: String, since: Date, opened: Bool)?
 
+    // Independent of the plain pointer hover preference. Keep sampling while
+    // stationary and across the gap between the Dock and the popup.
+    private var dragTimer: Timer?
+    private var dragCandidate: (id: String, since: TimeInterval)?
+
+    func watchFileDrag() {
+        guard dragTimer == nil else { return }
+        let poll = Timer(timeInterval: FolderPopupMotion.hoverPollInterval, repeats: true) { [weak self] _ in
+            self?.checkFileDrag()
+        }
+        dragTimer = poll
+        RunLoop.main.add(poll, forMode: .common)
+        checkFileDrag()
+    }
+
+    private func checkFileDrag() {
+        guard NSEvent.pressedMouseButtons & 1 != 0 else {
+            dragTimer?.invalidate()
+            dragTimer = nil
+            dragCandidate = nil
+            return
+        }
+        let mouse = NSEvent.mouseLocation
+        let panel = FolderPanelController.shared
+        guard nearDock(mouse), panel.canReceiveFiles, !panel.popupContains(mouse),
+              NSPasteboard(name: .drag).availableType(from: [.fileURL]) != nil,
+              let (item, id) = folderUnderPointer(mouse), panel.folderID != id else {
+            dragCandidate = nil
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let candidate = dragCandidate, candidate.id == id else {
+            dragCandidate = (id, now)
+            return
+        }
+        guard now - candidate.since >= 0.24 else { return }
+        panel.show(folderID: id, item: item, viaHover: true, fileDrag: true)
+        dragCandidate = nil
+    }
+
+    private func folderUnderPointer(_ mouse: CGPoint) -> (DockItem, String)? {
+        guard let item = DockAX.shared.item(at: CGPoint(x: mouse.x, y: primaryHeight - mouse.y)),
+              let path = item.url?.standardizedFileURL.resolvingSymlinksInPath().path,
+              let folder = FolderStore.shared.folders.first(where: {
+                  FolderActions.dockURL(for: $0).standardizedFileURL.resolvingSymlinksInPath().path == path
+              }) else { return nil }
+        return (item, folder.id)
+    }
+
     func update() {
         if FolderPrefs.opensOnHover { start() } else { stop() }
     }
@@ -62,11 +111,7 @@ final class FolderHover {
         let panel = FolderPanelController.shared
         // Not while a button is down (a click or a drag) or a menu is open.
         guard NSEvent.pressedMouseButtons == 0, !GlassMenuController.shared.isOpen,
-              let item = DockAX.shared.item(at: CGPoint(x: mouse.x, y: primaryHeight - mouse.y)),
-              let folderID = FolderStore.shared.folders.first(where: {
-                  FolderActions.dockURL(for: $0).standardizedFileURL.resolvingSymlinksInPath().path
-                      == item.url?.standardizedFileURL.resolvingSymlinksInPath().path
-              })?.id
+              let (item, folderID) = folderUnderPointer(mouse)
         else {
             // On the popup (or anywhere else): the visit to the tile is over.
             if !panel.popupContains(mouse) { hovered = nil }

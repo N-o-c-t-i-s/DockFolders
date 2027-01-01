@@ -71,6 +71,7 @@ final class EventInterceptor {
     private var swallowLeftUp = false
     private var swallowRightUp = false
     private var moves = MoveSlot()
+    private var trackingExternalDrag = false
     private var appDrag: (item: DockItem, start: CGPoint, active: Bool)?
 
     var isRunning: Bool { tap != nil }
@@ -142,6 +143,14 @@ final class EventInterceptor {
         if event.getIntegerValueField(.eventSourceUserData) == replayMarker { return pass }
 
         let location = event.location
+
+        // Start one main-thread watcher per gesture. Never intercept a Finder drag.
+        if type == .leftMouseDown || type == .leftMouseUp { trackingExternalDrag = false }
+        if type == .leftMouseDragged, !trackingExternalDrag, appDrag == nil, pending == nil,
+           nearDockEdge(location) {
+            trackingExternalDrag = true
+            main { FolderHover.shared.watchFileDrag() }
+        }
 
         // An app's tile being dragged: the Dock owns the drag, wherever it goes (even over the
         // popup); we only watch it.
